@@ -1,0 +1,91 @@
+namespace blooddb
+
+/// Create a table owned by the current WASM instance. Zero indicates failure.
+@export("blooddb_create")
+pub fn wasm_create() -> u64 {
+    match std.hot.try_box_new<Table>(new_table()) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// Release the table. Return one on success or zero for an invalid handle.
+@export("blooddb_drop")
+pub fn wasm_drop(handle: u64) -> u8 {
+    if std.hot.try_box_drop<Table>(handle) { 1 } else { 0 }
+}
+
+/// Insert a row. Return zero if the key exists or the table handle is invalid.
+@export("blooddb_insert")
+pub fn wasm_insert(handle: u64, id: u64, amount: u64, category: u64) -> u8 {
+    let success = std.hot.try_with_box_mut<Table, bool>(handle) { table =>
+        insert(mut table, Row { id, amount, category })
+    } ?? false
+    if success { 1 } else { 0 }
+}
+
+/// Find a row and store its values in the two output parameters.
+@export("blooddb_lookup")
+pub fn wasm_lookup(handle: u64, id: u64, mut amount: u64, mut category: u64) -> u8 {
+    let result = std.hot.try_with_box<Table, Option<Row>>(handle) { table => lookup(table, id) } ?? .None
+    if result is .Some(row) {
+        amount = row.amount
+        category = row.category
+        return 1
+    }
+    0
+}
+
+/// Return the number of rows. The maximum u64 value indicates an invalid handle.
+@export("blooddb_count")
+pub fn wasm_count(handle: u64) -> u64 {
+    std.hot.try_with_box<Table, u64>(handle) { table => row_count(table) } ?? std.u64.MAX
+}
+
+/// Sum the selected amounts. The maximum u64 value indicates overflow or an invalid handle.
+@export("blooddb_sum")
+pub fn wasm_sum(handle: u64, threshold: u64) -> u64 {
+    let result = std.hot.try_with_box<Table, Option<u64>>(handle) { table => sum_where_category(table, threshold) } ?? .None
+    result ?? std.u64.MAX
+}
+
+/// Store the selected sum in the output parameter. Return zero on overflow or an invalid handle.
+@export("blooddb_sum_checked")
+pub fn wasm_sum_checked(handle: u64, threshold: u64, mut total: u64) -> u8 {
+    let result = std.hot.try_with_box<Table, Option<u64>>(handle) { table => sum_where_category(table, threshold) } ?? .None
+    if result is .Some(value) {
+        total = value
+        return 1
+    }
+    0
+}
+
+test "WASM handles retain table data until release" {
+    let handle = wasm_create()
+    assert handle != 0
+    assert wasm_count(handle) == 0
+    assert wasm_insert(handle, 43, 100, 9) == 1
+    assert wasm_insert(handle, 43, 200, 3) == 0
+    assert wasm_sum(handle, 5) == 100
+    let amount: u64 = 0
+    let category: u64 = 0
+    assert wasm_lookup(handle, 43, mut amount, mut category) == 1
+    assert amount == 100
+    assert category == 9
+    assert wasm_lookup(handle, 88, mut amount, mut category) == 0
+    assert wasm_count(handle) == 1
+    assert wasm_drop(handle) == 1
+    assert wasm_count(handle) == std.u64.MAX
+}
+
+test "WASM sum overflow preserves the handle" {
+    let handle = wasm_create()
+    assert wasm_insert(handle, 1, std.u64.MAX, 2) == 1
+    assert wasm_insert(handle, 2, 1, 1) == 1
+    let total: u64 = 0
+    assert wasm_sum_checked(handle, 2, mut total) == 1
+    assert total == std.u64.MAX
+    assert wasm_sum_checked(handle, 0, mut total) == 0
+    assert wasm_count(handle) == 2
+    assert wasm_drop(handle) == 1
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BloodDB Lab</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="../README.md"><img src="../assets/mascot.png" alt="BloodDB mascot"> BloodDB <span>Lab</span></a>
+    <a href="https://github.com/wxkesh07/BloodDB">GitHub ↗</a>
+  </header>
+  <main>
+    <section class="hero">
+      <div><p class="eyebrow">EMBEDDED DATABASE ENGINE</p><h1>Data at the source.</h1><p>Explore a database written in Blood and running in your browser with WebAssembly.</p></div>
+      <div class="runtime"><span id="status-dot"></span><span id="status" role="status">Loading engine…</span></div>
+    </section>
+    <section class="metrics" aria-label="Database statistics">
+      <article><label>Rows</label><strong id="rows">—</strong></article>
+      <article><label>Last operation</label><strong id="elapsed">—</strong></article>
+      <article><label>WASM binary</label><strong id="size">—</strong></article>
+    </section>
+    <fieldset id="controls" disabled>
+      <legend class="sr-only">Database operations</legend>
+      <div class="grid">
+        <article class="panel"><h2>Insert</h2><form id="insert"><label for="id">ID</label><input id="id" value="1" inputmode="numeric" required><label for="amount">Amount</label><input id="amount" value="250" inputmode="numeric" required><label for="category">Category</label><input id="category" value="50" inputmode="numeric" required><button>Insert row</button></form></article>
+        <article class="panel"><h2>Lookup</h2><form id="lookup"><label for="lookup-id">ID</label><input id="lookup-id" value="1" inputmode="numeric" required><button>Find row</button></form><div class="separator"></div><h2>Aggregate</h2><form id="sum"><label for="threshold">Minimum category</label><input id="threshold" value="50" inputmode="numeric" required><button>Sum amounts</button></form></article>
+        <article class="panel demo"><h2>Sample data</h2><p>Generate rows to explore point lookups and filtered sums.</p><button id="seed">Insert 10,000 sample rows</button><button class="secondary" id="reset">Reset database</button><p class="muted">The database lives in the current browser session.</p></article>
+      </div>
+      <section class="output"><div><h2>Result</h2><span>LIVE RESPONSE</span></div><pre id="result" aria-live="polite">Ready.</pre></section>
+    </fieldset>
+  </main>
+  <footer>BloodDB · Apache 2.0</footer>
+</body>
+</html>

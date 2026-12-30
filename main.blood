@@ -1,0 +1,22 @@
+namespace blooddb
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 4 || args[0] != "benchmark" {
+        std.sys.Stdio.eprintln("Usage: blooddb benchmark <rows> <lookups> <threshold>")
+        return 1
+    }
+    let rows = std.num.parse_u64(args[1]) ?? 0
+    let lookups = std.num.parse_u64(args[2]) ?? 0
+    let threshold = std.num.parse_u64(args[3]) ?? 101
+    if rows == 0 || rows > 10000000 || lookups == 0 || lookups > 10000000 || threshold > 100 {
+        std.sys.Stdio.eprintln("Rows and lookups must be between 1 and 10000000. Threshold must be between 0 and 100.")
+        return 1
+    }
+    let result = run_benchmark(rows, lookups, threshold)
+    let json = std.json.encode(result)
+    std.sys.Stdio.write_out("$json\n") catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}

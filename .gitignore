@@ -1,0 +1,13 @@
+target/
+build/
+.dist/
+.blood/
+__pycache__/
+.venv/
+*.exe
+*.dll
+*.so
+*.dylib
+*.wasm
+*.profraw
+/blooddb

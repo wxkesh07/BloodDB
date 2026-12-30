@@ -1,0 +1,47 @@
+namespace blooddb
+
+@derive(Copy, std.Json)
+pub struct BenchmarkResult {
+    pub rows: u64,
+    pub insert_ns: u64,
+    pub lookup_ns: u64,
+    pub scan_ns: u64,
+    pub lookup_checksum: u64,
+    pub scan_checksum: u64,
+}
+
+/// Generate a repeatable workload and time the three engine operations.
+pub fn run_benchmark(rows: u64, lookups: u64, threshold: u64) -> BenchmarkResult needs { std.sys.Clock } {
+    let dataset = Vec.with_capacity<Row>(rows)
+    for id in 0..rows {
+        dataset.push(Row { id, amount: (id * 37) % 100000, category: id % 100 })
+    }
+    let keys = Vec.with_capacity<u64>(lookups)
+    for j in 0..lookups { keys.push((j * 7919) % rows) }
+
+    let table = new_table()
+    let start = std.sys.Clock.now()
+    for row in dataset { assert insert(mut table, row) }
+    let insert_ns = std.sys.Clock.now() - start
+
+    let lookup_checksum: u64 = 0
+    let start = std.sys.Clock.now()
+    for id in keys {
+        if lookup(table, id) is .Some(row) { lookup_checksum += row.amount }
+    }
+    let lookup_ns = std.sys.Clock.now() - start
+
+    let start = std.sys.Clock.now()
+    let scan_checksum = sum_where_category(table, threshold) ?? std.u64.MAX
+    let scan_ns = std.sys.Clock.now() - start
+    BenchmarkResult { rows: row_count(table), insert_ns, lookup_ns, scan_ns, lookup_checksum, scan_checksum }
+}
+
+test "small deterministic workload" {
+    provide { std.sys.Clock.Fixed } {
+        let result = run_benchmark(4, 4, 2)
+        assert result.rows == 4
+        assert result.lookup_checksum == 222
+        assert result.scan_checksum == 185
+    }
+}

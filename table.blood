@@ -1,0 +1,96 @@
+namespace blooddb
+
+/// An integer row. IDs must be unique within each table.
+@derive(Copy, std.Eq)
+pub struct Row {
+    pub id: u64,
+    pub amount: u64,
+    pub category: u64,
+}
+
+/// An in-memory table with a primary-key index and contiguous data columns.
+pub struct Table {
+    priv amounts: Vec<u64>,
+    priv categories: Vec<u64>,
+    priv index: Map<u64, u64>,
+}
+
+pub fn new_table() -> Table {
+    Table { amounts: [], categories: [], index: Map.new() }
+}
+
+pub fn row_count(table: Table) -> u64 {
+    table.amounts.len()
+}
+
+/// Insert a row. Return false when the ID is already in the table.
+pub fn insert(mut table: Table, row: Row) -> bool {
+    if table.index.contains(row.id) { return false }
+    let position = table.amounts.len()
+    table.amounts.push(row.amount)
+    table.categories.push(row.category)
+    table.index.insert(row.id, position)
+    true
+}
+
+/// Return the row with the specified primary key, if it exists.
+pub fn lookup(table: Table, id: u64) -> Option<Row> {
+    let .Some(position) = table.index.lookup(id) else { return .None }
+    .Some(Row { id, amount: table.amounts[position], category: table.categories[position] })
+}
+
+/// Sum the selected rows. Return None if the total exceeds the maximum u64 value.
+pub fn sum_where_category(table: Table, threshold: u64) -> Option<u64> {
+    let total: u64 = 0
+    let amounts = table.amounts.view_of()
+    let categories = table.categories.view_of()
+    for position in 0..amounts.len() {
+        if categories[position] >= threshold {
+            total = std.u64.checked_add(total, amounts[position]) catch {
+                std.Overflow { .. } => { return .None }
+            }
+        }
+    }
+    .Some(total)
+}
+
+test "empty table" {
+    let table = new_table()
+    assert row_count(table) == 0
+    assert lookup(table, 99).is_none()
+    assert sum_where_category(table, 0) == .Some(0)
+}
+
+test "arbitrary primary keys and duplicate rejection" {
+    let table = new_table()
+    assert insert(mut table, Row { id: 100, amount: 50, category: 8 })
+    assert insert(mut table, Row { id: 2, amount: 40, category: 3 })
+    assert !insert(mut table, Row { id: 100, amount: 99, category: 9 })
+    assert row_count(table) == 2
+    assert lookup(table, 100) == .Some(Row { id: 100, amount: 50, category: 8 })
+    assert lookup(table, 2) == .Some(Row { id: 2, amount: 40, category: 3 })
+    assert lookup(table, 17).is_none()
+    assert sum_where_category(table, 8) == .Some(50)
+    assert sum_where_category(table, 9) == .Some(0)
+    assert sum_where_category(table, 0) == .Some(90)
+}
+
+test "column storage and index grow with inserts" {
+    let table = new_table()
+    for i in 0..1000 {
+        assert insert(mut table, Row { id: i * 13, amount: i, category: i % 10 })
+    }
+    assert row_count(table) == 1000
+    assert lookup(table, 13 * 999) == .Some(Row { id: 13 * 999, amount: 999, category: 9 })
+    assert sum_where_category(table, 10) == .Some(0)
+    assert sum_where_category(table, 0) == .Some(499500)
+}
+
+test "sum reports overflow without affecting table contents" {
+    let table = new_table()
+    assert insert(mut table, Row { id: 1, amount: std.u64.MAX, category: 2 })
+    assert insert(mut table, Row { id: 2, amount: 1, category: 1 })
+    assert sum_where_category(table, 0).is_none()
+    assert sum_where_category(table, 2) == .Some(std.u64.MAX)
+    assert lookup(table, 2) == .Some(Row { id: 2, amount: 1, category: 1 })
+}
