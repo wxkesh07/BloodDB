@@ -5,6 +5,8 @@
 <h1 align="center">BloodDB</h1>
 <p align="center">An embedded database engine written in Blood.</p>
 
+[![BloodDB verification](https://github.com/wxkesh07/BloodDB/actions/workflows/ci.yml/badge.svg)](https://github.com/wxkesh07/BloodDB/actions/workflows/ci.yml)
+
 BloodDB aims to become a competitive database for native applications and browsers. Its engine uses the Blood programming language. The project measures performance against SQLite and DuckDB with repeatable workloads and checks the results for correctness.
 
 ## Project goals
