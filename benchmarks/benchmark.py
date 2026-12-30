@@ -204,7 +204,7 @@ def markdown(report, raw_filename=None):
         "- BloodDB uses its native engine API. The SQL engines use the Python SQL APIs. Their point lookup times include one API call and SQL execution per key.",
         "- The batched lookup column for the SQL engines uses one set-oriented query and preloaded keys. It provides an additional comparison with lower client overhead.",
         "- The filtered sum is a single query. The reported times do not include result formatting.",
-        "- The prototype has no durable transactions, so these figures measure memory-resident operations only. They do not establish overall database performance or ACID equivalence.",
+        "- The BloodDB benchmark uses memory-resident operations without durable transactions. These figures do not establish overall database performance or ACID equivalence.",
         "- DuckDB uses one execution thread. Trials use fresh databases and rotate engine order.",
         "",
         "## Environment",

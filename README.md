@@ -54,6 +54,8 @@ Run the CLI integration tests with `python tests/sql_cli.py build/blooddb`.
 
 On Linux, run `python tests/memory_pressure.py build/blooddb` to verify that an allocation failure during a transaction preserves the previously committed file.
 
+For the browser recovery test, install Playwright with `npm install --no-save --package-lock=false playwright@1.66.1`, run `npx playwright install chromium`, build the WASM module and run `node tests/browser.cjs`.
+
 ## Browser playground
 
 Compile the WebAssembly module with the browser-compatible target and start a local HTTP server from the project root.
@@ -72,7 +74,23 @@ Open [http://localhost:8000/web/](http://localhost:8000/web/) to insert sample r
 
 The [benchmark harness](benchmarks/README.md) creates equivalent data and checks result values against an independent calculation.
 
-### One million rows
+### SQL and persistence (v0.2.0)
+
+100,000 rows, 1,000 SQL point reads, 1,000 rows per INSERT, and five measured trials. Times are medians in milliseconds. Each engine executes SQL against a persistent file.
+
+| Engine | Load transaction | SQL point reads | Filtered SUM | Single-row COMMIT |
+| --- | ---: | ---: | ---: | ---: |
+| BloodDB | **25.941** | **63.851** | **0.168** | 3.040 |
+| SQLite 3.46.1 | 92.765 | 129.765 | 3.775 | **0.176** |
+| DuckDB 2.0.1 | 2340.062 | 769.268 | 1.416 | 0.645 |
+
+BloodDB leads this workload in bulk SQL loading, point queries and filtered aggregation. Single-row commits cost more because the current storage engine rewrites the complete snapshot. The SQLite and DuckDB worker processes use their Python database APIs. BloodDB uses its native SQL CLI. These measurements include parsing and process communication.
+
+- [10,000-row SQL report](benchmarks/SQL-RESULTS.md) and [raw trials](benchmarks/sql-results.json)
+- [100,000-row SQL report](benchmarks/SQL-RESULTS-100K.md) and [raw trials](benchmarks/sql-results-100k.json)
+- [v0.2 in-memory regression report](benchmarks/V02-INMEMORY.md)
+
+### One million rows (v0.1.0)
 
 Five recorded trials on an Intel Core i5-13450HX with WSL Linux. All operation results matched the expected values. Times are medians in milliseconds.
 
@@ -87,7 +105,7 @@ The SQL engines also perform batched lookups. SQLite takes 5.272 ms and DuckDB t
 - [100,000-row report](benchmarks/RESULTS.md) and [raw trials](benchmarks/results.json)
 - [One-million-row report](benchmarks/RESULTS-1M.md) and [raw trials](benchmarks/results-1m.json)
 
-The current tests compare in-memory fixed-schema operations. SQLite and DuckDB execute SQL through their Python APIs. BloodDB runs its native integer interface. These benchmarks establish a baseline for this prototype. General SQL and durable transaction performance require equivalent features first.
+The v0.1 tests compare in-memory fixed-schema operations. SQLite and DuckDB execute SQL through their Python APIs. BloodDB runs its native integer interface. General SQL performance requires equivalent features and interfaces.
 
 ## License
 

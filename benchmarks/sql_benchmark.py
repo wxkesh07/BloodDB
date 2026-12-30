@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import sqlite3
 import statistics
 import subprocess
@@ -158,12 +159,26 @@ class SqlClient:
                 raise
 
 
-def prepare_input(rows, batch_size):
+def prepare_input(rows, batch_size, order):
+    ids = list(range(rows)) if order == "shuffled" else range(rows)
+    if order == "shuffled":
+        random.Random(42).shuffle(ids)
     statements = []
     for start in range(0, rows, batch_size):
-        values = ",".join(f"({i},{i * 37 % 100000},{i % 100})" for i in range(start, min(start + batch_size, rows)))
+        values = ",".join(f"({i},{i * 37 % 100000},{i % 100})" for i in ids[start:start + batch_size])
         statements.append("INSERT INTO events VALUES " + values)
     return statements
+
+
+def peak_resident_kib(pid):
+    # Linux reports the lifetime high-water resident set for the worker process.
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def expect(actual, expected, context):
@@ -239,6 +254,7 @@ def sample(engine, directory, args, statements, keys, expected):
         expect(client.scalar(count_sql), args.rows + 1, "Rollback count")
         expect(client.execute(f"SELECT amount FROM events WHERE id = {args.rows + 1}"), [], "Rolled back row")
 
+        measurements["worker_peak_resident_kib"] = peak_resident_kib(client.process.pid)
         measurements["close_ns"], _ = elapsed(client.close)
 
     reopen_start = time.perf_counter_ns()
@@ -271,7 +287,7 @@ def markdown(report, raw_filename):
     lines = [
         "# SQL and persistent storage benchmark",
         "",
-        f"{config['rows']:,} rows, {config['lookups']:,} point reads, {config['batch_size']:,} rows per INSERT, and category threshold {config['threshold']}.",
+        f"{config['rows']:,} rows, {config['lookups']:,} point reads, {config['batch_size']:,} rows per INSERT, category threshold {config['threshold']}, and {config['order']} key insertion order.",
         f"The harness uses {config['repeat']} recorded trials and {config['warmup']} warmup trial(s) per engine.",
         "All recorded trials passed the result, transaction, rollback and reopen checks.",
         "Every engine also passed a separate forced-process-interruption check.",
@@ -298,9 +314,11 @@ def markdown(report, raw_filename):
         for metric, label in METRICS:
             cells = [f"{report['engines'][name]['median_ns'][metric] / blood_times[metric]:.2f}×" for name in ("SQLite", "DuckDB")]
             lines.append(f"| {label} | {' | '.join(cells)} |")
-    lines += ["", "| Engine | Close (ms) | Files after close (KiB) |", "|---|---:|---:|"]
+    lines += ["", "| Engine | Close (ms) | Files after close (KiB) | Peak worker RSS (MiB) |", "|---|---:|---:|---:|"]
     for engine, data in report["engines"].items():
-        lines.append(f"| {engine} | {data['median_ns']['close_ns'] / 1_000_000:,.3f} | {data['median_closed_database_bytes'] / 1024:,.1f} |")
+        resident = data["median_worker_peak_resident_kib"]
+        resident_text = f"{resident / 1024:,.1f}" if resident is not None else "—"
+        lines.append(f"| {engine} | {data['median_ns']['close_ns'] / 1_000_000:,.3f} | {data['median_closed_database_bytes'] / 1024:,.1f} | {resident_text} |")
     lines += [
         "",
         "## Conditions",
@@ -316,6 +334,7 @@ def markdown(report, raw_filename):
         "- The interruption check commits one row, starts another transaction, and abruptly terminates the database process. After reopen, it verifies the first row and the absence of the uncommitted row. This check is outside the timed trials.",
         "- Reopen timing includes a new process launch, database open and the first COUNT query. The report gives close time separately because engines can perform additional I/O at close.",
         "- File size includes all regular files left in each database directory after clean close. The operating system page cache stays enabled.",
+        "- Peak worker RSS is the Linux VmHWM value before the first close. It includes the engine, runtime and worker adapter. This metric excludes the parent harness and reports no value on hosts that lack /proc.",
         "- These results cover the implemented fixed-schema SQL subset and clean reopen behavior. They establish neither crash recovery under power loss nor feature parity with either SQL baseline.",
         "",
         "## Environment",
@@ -349,6 +368,9 @@ def main():
     parser.add_argument("--threshold", type=int, default=50)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--order", choices=("sequential", "shuffled"), default="sequential")
+    parser.add_argument("--baseline-report", type=Path, help="Compare BloodDB timing medians with a matching JSON report")
+    parser.add_argument("--max-regression-percent", type=float, default=20.0)
     parser.add_argument("--temp-directory", type=Path, help="Parent directory for fresh file-backed databases")
     parser.add_argument("--json-output", type=Path)
     parser.add_argument("--markdown-output", type=Path)
@@ -357,6 +379,8 @@ def main():
         parser.error("Rows and lookups must be positive and at most 10000000. Batch size must be between 1 and 10000.")
     if not 0 <= args.threshold <= 100 or args.repeat < 1 or args.warmup < 0:
         parser.error("Threshold must be between 0 and 100. Repeat must be positive. Warmup must be nonnegative.")
+    if args.max_regression_percent < 0 or (args.baseline_report and args.baseline_only):
+        parser.error("A regression limit must be nonnegative and requires a BloodDB run.")
     if not args.baseline_only and (args.blooddb is None or not args.blooddb.resolve().is_file()):
         parser.error("Specify an existing BloodDB executable or explicitly select --baseline-only.")
     if args.blooddb:
@@ -367,7 +391,7 @@ def main():
     except ImportError:
         parser.error("Install DuckDB using python -m pip install -r benchmarks/requirements.txt")
 
-    statements = prepare_input(args.rows, args.batch_size)
+    statements = prepare_input(args.rows, args.batch_size, args.order)
     keys = [(i * 7919) % args.rows for i in range(args.lookups)]
     expected = {
         "lookup_checksum": sum(key * 37 % 100000 for key in keys),
@@ -397,7 +421,7 @@ def main():
         with args.blooddb.open("rb") as file:
             binary_digest = hashlib.file_digest(file, "sha256").hexdigest()
     report = {
-        "config": {key: getattr(args, key) for key in ("rows", "lookups", "batch_size", "threshold", "repeat", "warmup")},
+        "config": {key: getattr(args, key) for key in ("rows", "lookups", "batch_size", "threshold", "order", "repeat", "warmup")},
         "expected": expected,
         "process_interruption_verified": interruption_checks,
         "environment": {
@@ -419,6 +443,9 @@ def main():
             engine: {
                 "median_ns": {metric: statistics.median(sample[metric] for sample in samples) for metric in [*dict(METRICS), "close_ns"]},
                 "median_closed_database_bytes": statistics.median(sample["closed_database_bytes"] for sample in samples),
+                "median_worker_peak_resident_kib": statistics.median(
+                    [sample["worker_peak_resident_kib"] for sample in samples if sample["worker_peak_resident_kib"] is not None]
+                ) if any(sample["worker_peak_resident_kib"] is not None for sample in samples) else None,
                 "samples": samples,
             }
             for engine, samples in results.items()
@@ -430,6 +457,20 @@ def main():
     if args.markdown_output:
         args.markdown_output.write_text(output, encoding="utf-8")
     print(output)
+    if args.baseline_report:
+        baseline = json.loads(args.baseline_report.read_text(encoding="utf-8"))
+        for key in ("rows", "lookups", "batch_size", "threshold", "order"):
+            if baseline["config"].get(key, "sequential" if key == "order" else None) != report["config"][key]:
+                raise RuntimeError(f"Regression baseline has a different workload: {key}")
+        for key in ("platform", "processor", "blood_toolchain_pin"):
+            if baseline["environment"][key] != report["environment"][key]:
+                raise RuntimeError(f"Regression baseline has a different environment: {key}")
+        previous = baseline["engines"]["BloodDB"]["median_ns"]
+        current = report["engines"]["BloodDB"]["median_ns"]
+        limit = 1 + args.max_regression_percent / 100
+        regressions = [name for name, _ in METRICS if current[name] > previous[name] * limit]
+        if regressions:
+            raise RuntimeError(f"BloodDB timing regression exceeded {args.max_regression_percent:g}%: {', '.join(regressions)}")
 
 
 if __name__ == "__main__":

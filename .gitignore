@@ -11,3 +11,4 @@ __pycache__/
 *.wasm
 *.profraw
 /blooddb
+node_modules/

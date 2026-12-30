@@ -42,3 +42,7 @@ python benchmarks/sql_benchmark.py --blooddb build/blooddb --rows 100000 --json-
 ```
 
 The suite measures bulk SQL insertion, durable commits, point queries, filtered aggregation, rollback, and reopen. It checks results after a forced process termination as an additional correctness gate. Process termination does not simulate sudden hardware power loss.
+
+Use `--order shuffled` to insert keys in a reproducible nonsequential order. On Linux, the report includes the peak resident memory of each worker, including its runtime and adapter.
+
+On the same test host, pass `--baseline-report path/to/previous.json --max-regression-percent 20` to fail a run when a BloodDB timing median exceeds the corresponding baseline by more than 20 percent. The harness checks the workload and environment first. Use a stable benchmark host for timing regression checks.
