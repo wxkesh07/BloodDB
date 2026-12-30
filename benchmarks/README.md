@@ -1,6 +1,6 @@
 # BloodDB benchmarks
 
-The harness compares an experimental BloodDB engine with SQLite and DuckDB. It verifies the result of every operation before it records timings.
+The original harness compares BloodDB's in-memory engine with SQLite and DuckDB. It verifies the result of every operation before it records timings.
 
 ## Run
 

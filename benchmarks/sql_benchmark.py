@@ -355,7 +355,36 @@ def markdown(report, raw_filename):
     ]
     if raw_filename:
         lines.extend([f"See `{raw_filename}` for all recorded trials and correctness checks.", ""])
+    if "regression_check" in report:
+        check = report["regression_check"]
+        if check["failed_metrics"]:
+            status = "Failed: " + ", ".join(check["failed_metrics"])
+        else:
+            status = "Passed"
+        lines.extend([
+            "## Regression threshold", "",
+            f"Baseline: `{check['baseline_report']}`. Limit: {check['limit_percent']:g}% above the matching BloodDB median.",
+            f"Result: {status}.", "",
+        ])
     return "\n".join(lines)
+
+
+def regression_check(report, baseline_path, maximum_percent):
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    for key in ("rows", "lookups", "batch_size", "threshold", "order"):
+        if baseline["config"].get(key, "sequential" if key == "order" else None) != report["config"][key]:
+            raise RuntimeError(f"Regression baseline has a different workload: {key}")
+    for key in ("platform", "processor", "blood_toolchain_pin"):
+        if baseline["environment"][key] != report["environment"][key]:
+            raise RuntimeError(f"Regression baseline has a different environment: {key}")
+    previous = baseline["engines"]["BloodDB"]["median_ns"]
+    current = report["engines"]["BloodDB"]["median_ns"]
+    limit = 1 + maximum_percent / 100
+    return {
+        "baseline_report": baseline_path.name,
+        "limit_percent": maximum_percent,
+        "failed_metrics": [name for name, _ in METRICS if current[name] > previous[name] * limit],
+    }
 
 
 def main():
@@ -451,26 +480,17 @@ def main():
             for engine, samples in results.items()
         },
     }
+    if args.baseline_report:
+        report["regression_check"] = regression_check(report, args.baseline_report, args.max_regression_percent)
     if args.json_output:
         args.json_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     output = markdown(report, args.json_output.name if args.json_output else None)
     if args.markdown_output:
         args.markdown_output.write_text(output, encoding="utf-8")
     print(output)
-    if args.baseline_report:
-        baseline = json.loads(args.baseline_report.read_text(encoding="utf-8"))
-        for key in ("rows", "lookups", "batch_size", "threshold", "order"):
-            if baseline["config"].get(key, "sequential" if key == "order" else None) != report["config"][key]:
-                raise RuntimeError(f"Regression baseline has a different workload: {key}")
-        for key in ("platform", "processor", "blood_toolchain_pin"):
-            if baseline["environment"][key] != report["environment"][key]:
-                raise RuntimeError(f"Regression baseline has a different environment: {key}")
-        previous = baseline["engines"]["BloodDB"]["median_ns"]
-        current = report["engines"]["BloodDB"]["median_ns"]
-        limit = 1 + args.max_regression_percent / 100
-        regressions = [name for name, _ in METRICS if current[name] > previous[name] * limit]
-        if regressions:
-            raise RuntimeError(f"BloodDB timing regression exceeded {args.max_regression_percent:g}%: {', '.join(regressions)}")
+    regressions = report.get("regression_check", {}).get("failed_metrics", [])
+    if regressions:
+        raise RuntimeError(f"BloodDB timing regression exceeded {args.max_regression_percent:g}%: {', '.join(regressions)}")
 
 
 if __name__ == "__main__":

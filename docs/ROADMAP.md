@@ -2,6 +2,8 @@
 
 BloodDB aims to compete with established database engines. The first targets are embedded transactional applications and local analytical workloads. Each milestone must preserve query correctness and measure performance on equivalent operations.
 
+The engine, SQL parser, execution operators, storage and transaction mechanisms will use Blood. External tools may compile the engine, exercise its interfaces and provide benchmark baselines. SQL compatibility and migration tools will make adoption possible for existing applications. PostgreSQL-compatible network access is a later milestone.
+
 | Milestone | Core capabilities | Verification |
 | --- | --- | --- |
 | 0.1 | Integer column storage, primary-key index, native and WASM API | Reproducible memory-resident benchmarks |
@@ -11,6 +13,7 @@ BloodDB aims to compete with established database engines. The first targets are
 | 0.5 | Query planner, joins, indexes, vectorized operators | Analytical and transactional benchmark suites |
 | 0.6 | Multiple connections, concurrency control, database locking | Concurrent transaction consistency tests |
 | 0.7 | Database tooling, migration support, stable language bindings, WASM persistence | Integration tests for native and browser applications |
+| 0.8 | PostgreSQL-compatible connectivity, permissions, backups, observability | Driver compatibility and recovery tests |
 | 1.0 | Stable file and API contracts, recovery tooling, release engineering | Published compatibility and reliability guarantees |
 
 ## Performance and correctness
@@ -18,6 +21,7 @@ BloodDB aims to compete with established database engines. The first targets are
 - Publish workload definitions, measured timings, machine configuration, engine versions and source checksums.
 - Compare equivalent query results, schema constraints, commit boundaries and durability settings.
 - Measure read latency, throughput, commit cost, recovery time, memory consumption and storage size.
+- Compare native SQL APIs without adapter overhead when BloodDB has a stable native SQL interface.
 - Expand the test corpus as SQL features become available.
 - Treat changed file formats as explicit version changes and provide migration tools before a stable release.
 
