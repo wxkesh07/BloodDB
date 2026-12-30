@@ -88,7 +88,11 @@ BloodDB leads this workload in bulk SQL loading, point queries and filtered aggr
 
 - [10,000-row SQL report](benchmarks/SQL-RESULTS.md) and [raw trials](benchmarks/sql-results.json)
 - [100,000-row SQL report](benchmarks/SQL-RESULTS-100K.md) and [raw trials](benchmarks/sql-results-100k.json)
+- [100,000-row repeat with memory measurements](benchmarks/SQL-RESULTS-100K-MEMORY.md) and [raw trials](benchmarks/sql-results-100k-memory.json)
+- [Shuffled-key SQL report](benchmarks/SQL-RESULTS-SHUFFLED.md) and [raw trials](benchmarks/sql-results-shuffled.json)
 - [v0.2 in-memory regression report](benchmarks/V02-INMEMORY.md)
+
+The repeat used the same binary and recorded a BloodDB load time of 45.546 ms. SQLite took 91.671 ms and DuckDB took 2432.731 ms. The 35% timing regression gate flagged load and INSERT variation between the two runs. Peak worker RSS was 11.5 MiB for BloodDB, 37.1 MiB for SQLite and 88.0 MiB for DuckDB, including runtime and adapter memory.
 
 ### One million rows (v0.1.0)
 
