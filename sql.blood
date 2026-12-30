@@ -21,6 +21,9 @@ pub enum SqlStatement {
     Count,
     Sum { threshold: u64, zero_for_empty: bool },
     Select { query: SqlSelect },
+    Scan { projection: SqlProjection, threshold: u64, limit: u64, offset: u64 },
+    Update { id: u64, amount: Option<u64>, category: Option<u64> },
+    Delete { id: u64 },
     Begin,
     Commit,
     Rollback,
@@ -205,11 +208,59 @@ priv fn sql_select(bytes: [u8], mut position: u64) -> SqlStatement fails { SqlEr
         .Category
     } else { fail .Syntax { offset: position } }
     sql_from_events(bytes, mut position)?
+    let threshold: u64 = 0
+    if sql_accept_word(bytes, mut position, "where") {
+        if sql_accept_word(bytes, mut position, "id") {
+            sql_expect_symbol(bytes, mut position, '=')?
+            let id = sql_number(bytes, mut position)?
+            return .Select(SqlSelect { projection, id })
+        }
+        sql_expect_word(bytes, mut position, "category")?
+        sql_skip_space(bytes, mut position)
+        if position + 2 > bytes.len() || bytes[position] != '>' || bytes[position + 1] != '=' { fail .Syntax { offset: position } }
+        position += 2
+        threshold = sql_number(bytes, mut position)?
+    }
+    let limit: u64 = 100001
+    let offset: u64 = 0
+    if sql_accept_word(bytes, mut position, "limit") {
+        limit = sql_number(bytes, mut position)?
+        if limit > 100000 { fail .Syntax { offset: position } }
+        if sql_accept_word(bytes, mut position, "offset") { offset = sql_number(bytes, mut position)? }
+    }
+    .Scan { projection, threshold, limit, offset }
+}
+
+priv fn sql_where_id(bytes: [u8], mut position: u64) -> u64 fails { SqlError } {
     sql_expect_word(bytes, mut position, "where")?
     sql_expect_word(bytes, mut position, "id")?
     sql_expect_symbol(bytes, mut position, '=')?
-    let id = sql_number(bytes, mut position)?
-    .Select(SqlSelect { projection, id })
+    sql_number(bytes, mut position)?
+}
+
+priv fn sql_update(bytes: [u8], mut position: u64) -> SqlStatement fails { SqlError } {
+    sql_expect_word(bytes, mut position, "events")?
+    sql_expect_word(bytes, mut position, "set")?
+    let amount: Option<u64> = .None
+    let category: Option<u64> = .None
+    loop {
+        if sql_accept_word(bytes, mut position, "amount") && amount.is_none() {
+            sql_expect_symbol(bytes, mut position, '=')?
+            amount = .Some(sql_number(bytes, mut position)?)
+        } else if sql_accept_word(bytes, mut position, "category") && category.is_none() {
+            sql_expect_symbol(bytes, mut position, '=')?
+            category = .Some(sql_number(bytes, mut position)?)
+        } else { fail .Syntax { offset: position } }
+        if !sql_accept_symbol(bytes, mut position, ',') { break }
+    }
+    let id = sql_where_id(bytes, mut position)?
+    .Update { id, amount, category }
+}
+
+priv fn sql_delete(bytes: [u8], mut position: u64) -> SqlStatement fails { SqlError } {
+    sql_from_events(bytes, mut position)?
+    let id = sql_where_id(bytes, mut position)?
+    .Delete { id }
 }
 
 priv fn sql_parse_statement(text: str) -> SqlStatement fails { SqlError } {
@@ -221,6 +272,10 @@ priv fn sql_parse_statement(text: str) -> SqlStatement fails { SqlError } {
         sql_insert(bytes, mut position)?
     } else if sql_accept_word(bytes, mut position, "select") {
         sql_select(bytes, mut position)?
+    } else if sql_accept_word(bytes, mut position, "update") {
+        sql_update(bytes, mut position)?
+    } else if sql_accept_word(bytes, mut position, "delete") {
+        sql_delete(bytes, mut position)?
     } else if sql_accept_word(bytes, mut position, "begin") {
         let _ = sql_accept_word(bytes, mut position, "transaction")
         .Begin
@@ -285,6 +340,34 @@ priv fn sql_execute_statement(mut db: Database, statement: SqlStatement) -> SqlR
             if db_lookup(db, query.id) is .Some(row) {
                 sql_success([sql_project(row, query.projection)])
             } else { sql_success([]) }
+        },
+        .Scan { projection, threshold, limit, offset } => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            let rows: Vec<Vec<Option<u64>>> = []
+            // An unfiltered scan can address the requested page directly.
+            let skipped: u64 = if threshold == 0 { offset } else { 0 }
+            let start = if threshold == 0 {
+                if offset < db_count(db) { offset } else { db_count(db) }
+            } else { 0 }
+            for position in start..db_count(db) {
+                if rows.len() >= limit { break }
+                let .Some(row) = db_row_at(db, position) else { fail .Corrupt }
+                if row.category < threshold { continue }
+                if skipped < offset { skipped += 1; continue }
+                if rows.len() == 100000 { return sql_failure("Result exceeds 100000 rows. Use LIMIT and OFFSET.") }
+                rows.push(sql_project(row, projection))
+            }
+            sql_success(move rows)
+        },
+        .Update { id, amount, category } => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            let _ = db_update(mut db, id, amount, category)?
+            sql_success([])
+        },
+        .Delete { id } => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            let _ = db_delete(mut db, id)?
+            sql_success([])
         },
         .Begin => {
             if db_begin(mut db) { sql_success([]) } else { sql_failure("A transaction is already active.") }
@@ -374,5 +457,33 @@ test "SQL sum distinguishes NULL from zero and JSON encodes integers" {
         assert std.json.encode(response) == "{\"ok\":true,\"rows\":[[8,0,3]],\"error\":\"\"}"
         let response = execute_sql(mut db, "SELECT SUM(amount) FROM events WHERE category >= 4")
         assert std.json.encode(response) == "{\"ok\":true,\"rows\":[[null]],\"error\":\"\"}"
+    }
+}
+
+
+test "SQL mutations rollback original rows and maintain index" {
+    provide { std.sys.MemFs } {
+        let db = open_database("crud.bdb")?
+        assert execute_sql(mut db, "CREATE TABLE events(id INT PRIMARY KEY, amount INT, category INT)").ok
+        assert execute_sql(mut db, "INSERT INTO events VALUES (1,10,1),(2,20,2),(3,30,3)").ok
+        assert execute_sql(mut db, "BEGIN").ok
+        assert execute_sql(mut db, "INSERT INTO events VALUES (4,40,4)").ok
+        assert execute_sql(mut db, "UPDATE events SET category=9, amount=99 WHERE id=1").ok
+        assert execute_sql(mut db, "DELETE FROM events WHERE id=2").ok
+        assert execute_sql(mut db, "SELECT * FROM events WHERE id=1").rows == [[.Some(1),.Some(99),.Some(9)]]
+        assert execute_sql(mut db, "ROLLBACK").ok
+        assert execute_sql(mut db, "SELECT * FROM events").rows == [[.Some(1),.Some(10),.Some(1)], [.Some(2),.Some(20),.Some(2)], [.Some(3),.Some(30),.Some(3)]]
+        assert execute_sql(mut db, "BEGIN").ok
+        assert execute_sql(mut db, "DELETE FROM events WHERE id=2").ok
+        assert execute_sql(mut db, "INSERT INTO events VALUES (4,40,4)").ok
+        assert execute_sql(mut db, "UPDATE events SET amount=50 WHERE id=1").ok
+        assert execute_sql(mut db, "COMMIT").ok
+        let reopened = open_database("crud.bdb")?
+        assert execute_sql(mut reopened, "SELECT * FROM events WHERE id=1").rows == [[.Some(1),.Some(50),.Some(1)]]
+        assert execute_sql(mut reopened, "SELECT * FROM events WHERE id=2").rows.is_empty()
+        assert execute_sql(mut reopened, "SELECT * FROM events WHERE id=4").rows == [[.Some(4),.Some(40),.Some(4)]]
+        assert execute_sql(mut reopened, "SELECT amount FROM events WHERE category >= 3 LIMIT 1 OFFSET 1").rows == [[.Some(40)]]
+        assert !execute_sql(mut reopened, "UPDATE events SET id=8 WHERE id=1").ok
+        assert !execute_sql(mut reopened, "DELETE FROM events").ok
     }
 }

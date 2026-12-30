@@ -39,6 +39,8 @@ jobs:
           blood build --release -o build/blooddb
           python3 tests/sql_cli.py build/blooddb
           python3 tests/memory_pressure.py build/blooddb
+          python3 tests/stress.py build/blooddb --transactions 50 --operations 20 --writers 4 --races 5 --crashes 8
+          python3 tests/bulk_stress.py build/blooddb --rows 100000 --lookups 1000
 
       - name: WebAssembly verification
         run: |

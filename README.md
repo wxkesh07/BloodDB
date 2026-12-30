@@ -58,6 +58,17 @@ On Linux, run `python tests/memory_pressure.py build/blooddb` to verify that an 
 
 For the browser recovery test, install Playwright with `npm install --no-save --package-lock=false playwright@1.66.1`, run `npx playwright install chromium`, build the WASM module and run `node tests/browser.cjs`.
 
+## Development: CRUD, migration and stress verification
+
+The development branch extends v0.2 with primary-key UPDATE/DELETE, transactional rollback of destructive changes, bounded SELECT scans, a synchronous Python client and CSV/read-only SQLite migration for the supported three-column schema.
+
+```sh
+python tests/stress.py build/blooddb --transactions 500 --operations 50 --writers 8 --races 50 --crashes 60
+python tests/bulk_stress.py build/blooddb --rows 1000000 --lookups 5000
+```
+
+The differential suite compares results to SQLite, tests competing writers and interrupts commits using disposable databases. The bulk suite checks every reopened row. See [SQL documentation](docs/SQL.md) and [verification results](docs/VERIFICATION.md). BloodDB is still experimental; these capabilities do not provide general SQL compatibility or enterprise-ready durability.
+
 ## Browser playground
 
 Compile the WebAssembly module with the browser-compatible target and start a local HTTP server from the project root.
