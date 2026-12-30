@@ -46,9 +46,26 @@ python -m http.server 8000
 
 Open [http://localhost:8000/web/](http://localhost:8000/web/) to insert sample rows, look up records and calculate filtered sums. The browser executes the Blood engine in WebAssembly.
 
+![BloodDB browser playground](assets/playground.png)
+
 ## Benchmarks
 
-The [benchmark harness](benchmarks/README.md) creates equivalent data and checks result values against an independent calculation. See [measured results](benchmarks/RESULTS.md) and the [raw trials](benchmarks/results.json).
+The [benchmark harness](benchmarks/README.md) creates equivalent data and checks result values against an independent calculation.
+
+### One million rows
+
+Five recorded trials on an Intel Core i5-13450HX with WSL Linux. All operation results matched the expected values. Times are medians in milliseconds.
+
+| Engine | Insert | 5,000 point lookups | Filtered sum |
+| --- | ---: | ---: | ---: |
+| BloodDB | **72.868** | **0.401** | **1.106** |
+| SQLite 3.46.1 | 345.156 | 12.585 | 45.950 |
+| DuckDB 2.0.1 | 457.084 | 2,332.874 | 4.156 |
+
+The SQL engines also perform batched lookups. SQLite takes 5.272 ms and DuckDB takes 9.092 ms for this test.
+
+- [100,000-row report](benchmarks/RESULTS.md) and [raw trials](benchmarks/results.json)
+- [One-million-row report](benchmarks/RESULTS-1M.md) and [raw trials](benchmarks/results-1m.json)
 
 The current tests compare in-memory fixed-schema operations. SQLite and DuckDB execute SQL through their Python APIs. BloodDB runs its native integer interface. These benchmarks establish a baseline for this prototype. General SQL and durable transaction performance require equivalent features first.
 

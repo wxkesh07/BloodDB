@@ -1,0 +1,199 @@
+{
+  "config": {
+    "rows": 1000000,
+    "lookups": 5000,
+    "threshold": 50,
+    "repeat": 5,
+    "warmup": 1
+  },
+  "expected": {
+    "rows": 1000000,
+    "lookup_checksum": 249992500,
+    "scan_checksum": 25000250000
+  },
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "processor": "13th Gen Intel(R) Core(TM) i5-13450HX",
+    "logical_cpu_count": 16,
+    "python": "3.14.4",
+    "blood_toolchain_pin": "0.0.28",
+    "sqlite": "3.46.1",
+    "duckdb": "2.0.1",
+    "timestamp_utc": "2026-12-30T15:04:14.620477+00:00",
+    "blooddb_sha256": "e0a94d9e19ccb68524d9978857b6ba6bff90575857b38b5656ddc9141ffb57bf",
+    "blood_source_sha256": "0cf16d8c58143e7685115453081faf1ea1371ad6186f495a64da9ee19e06786b",
+    "git_commit": "662cf60b0e909d6e17b55f969f4eb8bb82eebd9a",
+    "git_status": ""
+  },
+  "engines": {
+    "BloodDB": {
+      "median_ns": {
+        "insert_ns": 72868330,
+        "lookup_ns": 400922,
+        "scan_ns": 1105785
+      },
+      "samples": [
+        {
+          "rows": 1000000,
+          "insert_ns": 89444336,
+          "lookup_ns": 400922,
+          "scan_ns": 1193792,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 100085393,
+          "lookup_ns": 331948,
+          "scan_ns": 1105785,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 67492276,
+          "lookup_ns": 417496,
+          "scan_ns": 1004912,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 62857206,
+          "lookup_ns": 408474,
+          "scan_ns": 1052789,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 72868330,
+          "lookup_ns": 339293,
+          "scan_ns": 1674390,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000
+        }
+      ]
+    },
+    "SQLite": {
+      "median_ns": {
+        "insert_ns": 345155860,
+        "lookup_ns": 12585208,
+        "scan_ns": 45950279,
+        "batch_lookup_ns": 5271804
+      },
+      "samples": [
+        {
+          "rows": 1000000,
+          "insert_ns": 330623262,
+          "lookup_ns": 14956501,
+          "scan_ns": 48319895,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 7427619,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 439500031,
+          "lookup_ns": 12585208,
+          "scan_ns": 45950279,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 5271804,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 345155860,
+          "lookup_ns": 12454049,
+          "scan_ns": 36325522,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 4086482,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 353331379,
+          "lookup_ns": 11183077,
+          "scan_ns": 34832561,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 4177316,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 326936795,
+          "lookup_ns": 16596549,
+          "scan_ns": 51309697,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 9093050,
+          "batch_lookup_checksum": 249992500
+        }
+      ]
+    },
+    "DuckDB": {
+      "median_ns": {
+        "insert_ns": 457083555,
+        "lookup_ns": 2332874245,
+        "scan_ns": 4155575,
+        "batch_lookup_ns": 9092369
+      },
+      "samples": [
+        {
+          "rows": 1000000,
+          "insert_ns": 497434595,
+          "lookup_ns": 2138218748,
+          "scan_ns": 4155575,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 9092369,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 443723110,
+          "lookup_ns": 2332874245,
+          "scan_ns": 4417733,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 9677267,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 486659379,
+          "lookup_ns": 2088982641,
+          "scan_ns": 2808182,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 7955233,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 457083555,
+          "lookup_ns": 2428270612,
+          "scan_ns": 5971985,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 7970589,
+          "batch_lookup_checksum": 249992500
+        },
+        {
+          "rows": 1000000,
+          "insert_ns": 404603979,
+          "lookup_ns": 2373190533,
+          "scan_ns": 3237260,
+          "lookup_checksum": 249992500,
+          "scan_checksum": 25000250000,
+          "batch_lookup_ns": 10313078,
+          "batch_lookup_checksum": 249992500
+        }
+      ]
+    }
+  }
+}
