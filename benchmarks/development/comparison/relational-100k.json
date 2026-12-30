@@ -1,0 +1,293 @@
+{
+  "rows": 100000,
+  "lookups": 1000,
+  "commits": 25,
+  "batch": 500,
+  "repeat": 3,
+  "seed": 713,
+  "host": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "versions": {
+    "BloodDB": "32257296887b9c7402234facc64635dba97dd7d2",
+    "SQLite": "3.55.0",
+    "DuckDB": "2.0.1",
+    "PostgreSQL": "16.2",
+    "MariaDB": "11.8.9-MariaDB-0+deb13u1 from Debian"
+  },
+  "transport": "one subprocess per client; line JSON; server drivers local TCP",
+  "durability": {
+    "BloodDB": "stable redo and manifest",
+    "SQLite": "WAL/FULL",
+    "DuckDB": "default persistent, one thread",
+    "PostgreSQL": "fsync, synchronous_commit and full_page_writes on",
+    "MariaDB": "InnoDB, flush at transaction commit=1"
+  },
+  "runs": {
+    "BloodDB": [
+      {
+        "bulk_load_ms": 423.522317,
+        "point_reads_ms": 76.718468,
+        "filtered_sum_ms": 65.098607,
+        "join_group_ms": 87.084743,
+        "single_update_commit_p50_ms": 3.987686,
+        "single_update_commit_max_ms": 5.509138,
+        "batch_mutation_ms": 504.139365,
+        "rollback_ms": 7.337735,
+        "reconnect_count_ms": 419.313787,
+        "exact_verification_ms": 621.448012,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 614.125495,
+        "point_reads_ms": 187.941152,
+        "filtered_sum_ms": 10.944737,
+        "join_group_ms": 148.038046,
+        "single_update_commit_p50_ms": 5.04635,
+        "single_update_commit_max_ms": 8.405342,
+        "batch_mutation_ms": 539.706011,
+        "rollback_ms": 9.725153,
+        "reconnect_count_ms": 589.436472,
+        "exact_verification_ms": 771.035648,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 826.931189,
+        "point_reads_ms": 150.685725,
+        "filtered_sum_ms": 13.070905,
+        "join_group_ms": 103.27825,
+        "single_update_commit_p50_ms": 4.328712,
+        "single_update_commit_max_ms": 10.767112,
+        "batch_mutation_ms": 494.273136,
+        "rollback_ms": 15.910515,
+        "reconnect_count_ms": 415.239746,
+        "exact_verification_ms": 663.607273,
+        "verified_rows": 99900
+      }
+    ],
+    "SQLite": [
+      {
+        "bulk_load_ms": 667.715855,
+        "point_reads_ms": 115.039726,
+        "filtered_sum_ms": 6.60809,
+        "join_group_ms": 61.095078,
+        "single_update_commit_p50_ms": 0.077435,
+        "single_update_commit_max_ms": 0.959776,
+        "batch_mutation_ms": 10.336041,
+        "rollback_ms": 0.041391,
+        "reconnect_count_ms": 165.736325,
+        "exact_verification_ms": 382.003738,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 694.761932,
+        "point_reads_ms": 129.339883,
+        "filtered_sum_ms": 7.35453,
+        "join_group_ms": 44.243819,
+        "single_update_commit_p50_ms": 0.137405,
+        "single_update_commit_max_ms": 1.569112,
+        "batch_mutation_ms": 13.754271,
+        "rollback_ms": 0.047711,
+        "reconnect_count_ms": 104.98037,
+        "exact_verification_ms": 469.533631,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 780.429426,
+        "point_reads_ms": 55.760583,
+        "filtered_sum_ms": 5.563208,
+        "join_group_ms": 69.525828,
+        "single_update_commit_p50_ms": 0.135792,
+        "single_update_commit_max_ms": 1.812975,
+        "batch_mutation_ms": 10.438973,
+        "rollback_ms": 0.040571,
+        "reconnect_count_ms": 119.939441,
+        "exact_verification_ms": 369.092609,
+        "verified_rows": 99900
+      }
+    ],
+    "DuckDB": [
+      {
+        "bulk_load_ms": 4025.880191,
+        "point_reads_ms": 997.887851,
+        "filtered_sum_ms": 3.537416,
+        "join_group_ms": 10.622207,
+        "single_update_commit_p50_ms": 0.654202,
+        "single_update_commit_max_ms": 2.151878,
+        "batch_mutation_ms": 74.362376,
+        "rollback_ms": 0.436519,
+        "reconnect_count_ms": 203.126901,
+        "exact_verification_ms": 642.739682,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 4793.257446,
+        "point_reads_ms": 908.777951,
+        "filtered_sum_ms": 2.181011,
+        "join_group_ms": 13.994078,
+        "single_update_commit_p50_ms": 0.475486,
+        "single_update_commit_max_ms": 3.715832,
+        "batch_mutation_ms": 74.741154,
+        "rollback_ms": 0.187528,
+        "reconnect_count_ms": 230.584566,
+        "exact_verification_ms": 833.27204,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 4505.092725,
+        "point_reads_ms": 1825.842147,
+        "filtered_sum_ms": 2.386306,
+        "join_group_ms": 17.029063,
+        "single_update_commit_p50_ms": 0.557549,
+        "single_update_commit_max_ms": 2.671771,
+        "batch_mutation_ms": 218.201802,
+        "rollback_ms": 0.202922,
+        "reconnect_count_ms": 683.027142,
+        "exact_verification_ms": 758.007376,
+        "verified_rows": 99900
+      }
+    ],
+    "PostgreSQL": [
+      {
+        "bulk_load_ms": 1041.282494,
+        "point_reads_ms": 318.34435,
+        "filtered_sum_ms": 10.399806,
+        "join_group_ms": 38.618335,
+        "single_update_commit_p50_ms": 1.509929,
+        "single_update_commit_max_ms": 45.107638,
+        "batch_mutation_ms": 43.659968,
+        "rollback_ms": 0.277613,
+        "reconnect_count_ms": 221.375226,
+        "exact_verification_ms": 641.911292,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 1570.557893,
+        "point_reads_ms": 617.709271,
+        "filtered_sum_ms": 9.122939,
+        "join_group_ms": 22.116709,
+        "single_update_commit_p50_ms": 1.156409,
+        "single_update_commit_max_ms": 4.735088,
+        "batch_mutation_ms": 48.677981,
+        "rollback_ms": 0.319185,
+        "reconnect_count_ms": 296.6624,
+        "exact_verification_ms": 652.930318,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 2123.09053,
+        "point_reads_ms": 1035.644035,
+        "filtered_sum_ms": 11.507527,
+        "join_group_ms": 67.125789,
+        "single_update_commit_p50_ms": 2.094774,
+        "single_update_commit_max_ms": 13.996181,
+        "batch_mutation_ms": 179.08026,
+        "rollback_ms": 0.644448,
+        "reconnect_count_ms": 504.17946,
+        "exact_verification_ms": 1232.535969,
+        "verified_rows": 99900
+      }
+    ],
+    "MariaDB": [
+      {
+        "bulk_load_ms": 1653.767398,
+        "point_reads_ms": 461.389917,
+        "filtered_sum_ms": 21.595074,
+        "join_group_ms": 168.226066,
+        "single_update_commit_p50_ms": 1.603714,
+        "single_update_commit_max_ms": 12.401731,
+        "batch_mutation_ms": 69.936804,
+        "rollback_ms": 0.212947,
+        "reconnect_count_ms": 177.489284,
+        "exact_verification_ms": 851.961084,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 1562.635039,
+        "point_reads_ms": 676.459782,
+        "filtered_sum_ms": 16.629774,
+        "join_group_ms": 125.921254,
+        "single_update_commit_p50_ms": 1.310528,
+        "single_update_commit_max_ms": 4.996055,
+        "batch_mutation_ms": 44.459906,
+        "rollback_ms": 0.264177,
+        "reconnect_count_ms": 189.847081,
+        "exact_verification_ms": 1025.121522,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 1458.215267,
+        "point_reads_ms": 1695.648418,
+        "filtered_sum_ms": 24.0208,
+        "join_group_ms": 220.116724,
+        "single_update_commit_p50_ms": 2.762121,
+        "single_update_commit_max_ms": 5.185011,
+        "batch_mutation_ms": 199.569988,
+        "rollback_ms": 0.425993,
+        "reconnect_count_ms": 336.510318,
+        "exact_verification_ms": 1117.726455,
+        "verified_rows": 99900
+      }
+    ]
+  },
+  "median_ms": {
+    "BloodDB": {
+      "bulk_load_ms": 614.125495,
+      "point_reads_ms": 150.685725,
+      "filtered_sum_ms": 13.070905,
+      "join_group_ms": 103.27825,
+      "single_update_commit_p50_ms": 4.328712,
+      "single_update_commit_max_ms": 8.405342,
+      "batch_mutation_ms": 504.139365,
+      "rollback_ms": 9.725153,
+      "reconnect_count_ms": 419.313787,
+      "exact_verification_ms": 663.607273
+    },
+    "SQLite": {
+      "bulk_load_ms": 694.761932,
+      "point_reads_ms": 115.039726,
+      "filtered_sum_ms": 6.60809,
+      "join_group_ms": 61.095078,
+      "single_update_commit_p50_ms": 0.135792,
+      "single_update_commit_max_ms": 1.569112,
+      "batch_mutation_ms": 10.438973,
+      "rollback_ms": 0.041391,
+      "reconnect_count_ms": 119.939441,
+      "exact_verification_ms": 382.003738
+    },
+    "DuckDB": {
+      "bulk_load_ms": 4505.092725,
+      "point_reads_ms": 997.887851,
+      "filtered_sum_ms": 2.386306,
+      "join_group_ms": 13.994078,
+      "single_update_commit_p50_ms": 0.557549,
+      "single_update_commit_max_ms": 2.671771,
+      "batch_mutation_ms": 74.741154,
+      "rollback_ms": 0.202922,
+      "reconnect_count_ms": 230.584566,
+      "exact_verification_ms": 758.007376
+    },
+    "PostgreSQL": {
+      "bulk_load_ms": 1570.557893,
+      "point_reads_ms": 617.709271,
+      "filtered_sum_ms": 10.399806,
+      "join_group_ms": 38.618335,
+      "single_update_commit_p50_ms": 1.509929,
+      "single_update_commit_max_ms": 13.996181,
+      "batch_mutation_ms": 48.677981,
+      "rollback_ms": 0.319185,
+      "reconnect_count_ms": 296.6624,
+      "exact_verification_ms": 652.930318
+    },
+    "MariaDB": {
+      "bulk_load_ms": 1562.635039,
+      "point_reads_ms": 676.459782,
+      "filtered_sum_ms": 21.595074,
+      "join_group_ms": 168.226066,
+      "single_update_commit_p50_ms": 1.603714,
+      "single_update_commit_max_ms": 5.185011,
+      "batch_mutation_ms": 69.936804,
+      "rollback_ms": 0.264177,
+      "reconnect_count_ms": 189.847081,
+      "exact_verification_ms": 1025.121522
+    }
+  }
+}
