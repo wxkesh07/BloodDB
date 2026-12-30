@@ -31,4 +31,16 @@ assert.equal(engine.blooddb_count(handle), 3n);
 engine.blood_free(pointer, 16);
 assert.equal(engine.blooddb_drop(handle), 1);
 assert.equal(engine.blooddb_count(handle), -1n);
+assert.equal(engine.blooddb_drop(handle), 0);
+assert.equal(engine.blooddb_insert(handle, 1n, 2n, 3n), 0);
+assert.equal(engine.blooddb_sum(handle, 0n), -1n);
+
+for (let i = 0; i < 500; i++) {
+  const temporary = engine.blooddb_create();
+  assert.notEqual(temporary, 0n);
+  assert.equal(engine.blooddb_insert(temporary, BigInt(i), 1n, 0n), 1);
+  assert.equal(engine.blooddb_count(temporary), 1n);
+  assert.equal(engine.blooddb_drop(temporary), 1);
+  assert.equal(engine.blooddb_count(temporary), -1n);
+}
 console.log(`WASM smoke test passed (${bytes.byteLength} bytes).`);

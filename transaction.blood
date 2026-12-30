@@ -1,0 +1,199 @@
+namespace blooddb
+
+@derive(Copy)
+priv struct Checkpoint {
+    priv count: u64,
+    priv created: bool,
+}
+
+/// A database session sees its own changes until commit or rollback. A file commit rejects stale sessions.
+pub struct Database {
+    priv path: str,
+    priv table: Table,
+    priv created: bool,
+    priv revision: u64,
+    priv checksum: u32,
+    priv checkpoint: Option<Checkpoint>,
+}
+
+pub fn open_database(path: str) -> Database needs { std.sys.Fs } fails { StorageError } {
+    if path.is_empty() { fail .Io }
+    let snapshot = load_snapshot(path)?
+    Database { path: path.clone(), table: snapshot.table, created: snapshot.info.created, revision: snapshot.info.revision, checksum: snapshot.info.checksum, checkpoint: .None }
+}
+
+pub fn db_has_table(db: Database) -> bool { db.created }
+
+pub fn db_count(db: Database) -> u64 { row_count(db.table) }
+
+pub fn db_lookup(db: Database, id: u64) -> Option<Row> { lookup(db.table, id) }
+
+pub fn db_sum(db: Database, threshold: u64) -> Option<u64> { sum_where_category(db.table, threshold) }
+
+pub fn db_has_category(db: Database, threshold: u64) -> bool { has_category(db.table, threshold) }
+
+pub fn db_begin(mut db: Database) -> bool {
+    if db.checkpoint.is_some() { return false }
+    db.checkpoint = .Some(Checkpoint { count: db_count(db), created: db.created })
+    true
+}
+
+pub fn db_rollback(mut db: Database) -> bool {
+    let .Some(checkpoint) = db.checkpoint else { return false }
+    truncate_table(mut db.table, checkpoint.count)
+    db.created = checkpoint.created
+    db.checkpoint = .None
+    true
+}
+
+pub fn db_commit(mut db: Database) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let .Some(checkpoint) = db.checkpoint else { return false }
+    if checkpoint.count == db_count(db) && checkpoint.created == db.created {
+        db.checkpoint = .None
+        return true
+    }
+    let published = publish_snapshot(db.path, db.table, db.created, db.revision, db.checksum)?
+    // After a successful rename the session must preserve the new state, even if the directory flush fails.
+    db.revision = published.revision
+    db.checksum = published.checksum
+    db.checkpoint = .None
+    if !published.durable { fail .CommitUncertain }
+    true
+}
+
+priv fn finish_autocommit(mut db: Database) -> bool needs { std.sys.Fs } fails { StorageError } {
+    db_commit(mut db) catch {
+        error => {
+            let _ = db_rollback(mut db)
+            fail error
+        },
+    }
+}
+
+pub fn db_create(mut db: Database) -> bool needs { std.sys.Fs } fails { StorageError } {
+    if db.created { return false }
+    let auto = db.checkpoint.is_none()
+    if auto { assert db_begin(mut db) }
+    db.created = true
+    if auto { return finish_autocommit(mut db)? }
+    true
+}
+
+/// Insert one statement atomically. A duplicate key reverts every row inserted by the statement.
+pub fn db_insert_many(mut db: Database, rows: [Row]) -> bool needs { std.sys.Fs } fails { StorageError } {
+    if !db.created { return false }
+    let original = db_count(db)
+    if rows.len() > MAX_DATABASE_ROWS - original { fail .Limit }
+    let auto = db.checkpoint.is_none()
+    if auto { assert db_begin(mut db) }
+    for row in rows {
+        if !insert(mut db.table, row) {
+            truncate_table(mut db.table, original)
+            if auto { assert db_rollback(mut db) }
+            return false
+        }
+    }
+    if auto { return finish_autocommit(mut db)? }
+    true
+}
+
+test "transaction rollback and atomic duplicate statement" {
+    provide { std.sys.MemFs } {
+        let db = open_database(":memory:")?
+        assert db_create(mut db)?
+        assert !db_create(mut db)?
+        assert db_begin(mut db)
+        assert !db_begin(mut db)
+        assert db_insert_many(mut db, [Row { id: 1, amount: 10, category: 3 }])?
+        assert !db_insert_many(mut db, [Row { id: 2, amount: 20, category: 3 }, Row { id: 1, amount: 99, category: 3 }])?
+        assert db_lookup(db, 2).is_none()
+        assert db_count(db) == 1
+        assert db_rollback(mut db)
+        assert db_count(db) == 0
+        assert db_insert_many(mut db, [Row { id: 1, amount: 11, category: 4 }])?
+        assert db_count(db) == 1
+    }
+}
+
+test "persistent commit reopen rollback and stale writer conflict" {
+    provide { std.sys.MemFs } {
+        let db = open_database("events.bdb")?
+        assert !db_has_table(db)
+        assert db_create(mut db)?
+        let stale = open_database("events.bdb")?
+        assert db_begin(mut db)
+        assert db_insert_many(mut db, [Row { id: 43, amount: 87, category: 12 }])?
+        let old = open_database("events.bdb")?
+        assert db_count(old) == 0
+        assert db_commit(mut db)?
+        assert db_begin(mut db)
+        assert db_insert_many(mut db, [Row { id: 8, amount: 99, category: 12 }])?
+        assert db_rollback(mut db)
+        let reopened = open_database("events.bdb")?
+        assert db_has_table(reopened)
+        assert db_count(reopened) == 1
+        assert db_lookup(reopened, 43) == .Some(Row { id: 43, amount: 87, category: 12 })
+        assert db_lookup(reopened, 8).is_none()
+        let rejected = try db_insert_many(mut stale, [Row { id: 99, amount: 3, category: 1 }])
+        assert rejected.is_err()
+        assert db_count(stale) == 0
+        let latest = open_database("events.bdb")?
+        assert db_count(latest) == 1
+    }
+}
+
+test "schema rollback and failed autocommit preserve existing data" {
+    provide { std.sys.MemFs } {
+        let missing = open_database("missing/events.bdb")?
+        let failed_create = try db_create(mut missing)
+        assert failed_create.is_err()
+        assert !db_has_table(missing)
+        assert db_begin(mut missing)
+        assert db_create(mut missing)?
+        assert db_rollback(mut missing)
+        assert !db_has_table(missing)
+        let db = open_database("events.bdb")?
+        assert db_create(mut db)?
+        assert db_insert_many(mut db, [Row { id: 7, amount: 12, category: 5 }])?
+        assert db_has_category(db, 5)
+        assert !db_has_category(db, 6)
+        let rejected_duplicate = db_insert_many(mut db, [Row { id: 8, amount: 2, category: 1 }, Row { id: 7, amount: 1, category: 1 }])?
+        assert !rejected_duplicate
+        let reopened = open_database("events.bdb")?
+        assert db_count(reopened) == 1
+        assert db_lookup(reopened, 8).is_none()
+    }
+}
+
+test "open refuses corrupt file without overwriting it" {
+    provide { std.sys.MemFs } {
+        let original = std.bytes.of_str("truncated database")
+        std.sys.Fs.write("events.bdb", original)?
+        let invalid = try open_database("events.bdb")
+        assert invalid.is_err()
+        assert std.sys.Fs.read("events.bdb")? == original
+    }
+}
+
+test "stable commit on host filesystem survives reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blooddb-durable")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("events.bdb")?
+        let db = open_database(path)?
+        assert db_begin(mut db)
+        assert db_create(mut db)?
+        assert db_insert_many(mut db, [Row { id: 17, amount: 23, category: 31 }])?
+        assert db_commit(mut db)?
+        let snapshot = std.sys.Fs.read(path)?
+        assert snapshot.len() == 60
+        let other = open_database(path)?
+        assert db_lookup(other, 17) == .Some(Row { id: 17, amount: 23, category: 31 })
+        assert db_insert_many(mut db, [Row { id: 29, amount: 37, category: 41 }])?
+        let failed = try db_insert_many(mut other, [Row { id: 53, amount: 59, category: 61 }])
+        assert failed is .Err(.Conflict)
+        let reopened = open_database(path)?
+        assert db_count(reopened) == 2
+        assert db_lookup(reopened, 53).is_none()
+    }
+}

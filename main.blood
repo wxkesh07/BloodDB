@@ -1,9 +1,16 @@
 namespace blooddb
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "sql" {
+        return run_sql_session(args[1])
+    }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out("Usage:\n  blooddb benchmark <rows> <lookups> <threshold>\n  blooddb sql <database-path | :memory:>\n") catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
     if args.len() != 4 || args[0] != "benchmark" {
-        std.sys.Stdio.eprintln("Usage: blooddb benchmark <rows> <lookups> <threshold>")
+        std.sys.Stdio.eprintln("Use blooddb --help for available commands.")
         return 1
     }
     let rows = std.num.parse_u64(args[1]) ?? 0
@@ -19,4 +26,32 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
         std.sys.IoError { .. } => { return 1 }
     }
     0
+}
+
+/// Read a sequence of SQL statements and emit one JSON result per input line.
+pub fn run_sql_session(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let db = open_database(path) catch {
+        _ => {
+            write_sql_response(SqlResult { ok: false, rows: [], error: "Could not open database." }) catch { std.sys.IoError { .. } => { return 1 } }
+            return 1
+        }
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 64 * 1024 * 1024, buffer_bytes: 64 * 1024 })
+    while true {
+        let next_line = reader.next_line() catch {
+            _ => {
+                write_sql_response(SqlResult { ok: false, rows: [], error: "Could not read the SQL statement." }) catch { std.sys.IoError { .. } => { return 1 } }
+                return 1
+            }
+        }
+        let .Some(line) = next_line else { return 0 }
+        let response = execute_sql(mut db, line)
+        write_sql_response(response) catch { std.sys.IoError { .. } => { return 1 } }
+    }
+    0
+}
+
+priv fn write_sql_response(response: SqlResult) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let json = std.json.encode(response)
+    std.sys.Stdio.write_out("$json\n")?
 }

@@ -10,27 +10,66 @@ pub struct Row {
 
 /// An in-memory table with a primary-key index and contiguous data columns.
 pub struct Table {
+    priv ids: Vec<u64>,
     priv amounts: Vec<u64>,
     priv categories: Vec<u64>,
     priv index: Map<u64, u64>,
 }
 
 pub fn new_table() -> Table {
-    Table { amounts: [], categories: [], index: Map.new() }
+    Table { ids: [], amounts: [], categories: [], index: Map.new() }
 }
 
 pub fn row_count(table: Table) -> u64 {
     table.amounts.len()
 }
 
-/// Insert a row. Return false when the ID is already in the table.
-pub fn insert(mut table: Table, row: Row) -> bool {
-    if table.index.contains(row.id) { return false }
+/// Reserve every backing buffer before changing row counts or index entries.
+priv fn reserve_row(mut table: Table) {
+    table.ids.reserve(1)
+    table.amounts.reserve(1)
+    table.categories.reserve(1)
+    table.index.reserve(1)
+}
+
+priv fn append_reserved(mut table: Table, row: Row) {
     let position = table.amounts.len()
+    table.ids.push(row.id)
     table.amounts.push(row.amount)
     table.categories.push(row.category)
     table.index.insert(row.id, position)
+}
+
+/// Insert a row. Return false when the ID is already in the table.
+pub fn insert(mut table: Table, row: Row) -> bool {
+    if table.index.contains(row.id) { return false }
+    reserve_row(mut table)
+    append_reserved(mut table, row)
     true
+}
+
+/// Read a row by its insertion position.
+pub fn row_at(table: Table, position: u64) -> Option<Row> {
+    if position >= row_count(table) { return .None }
+    .Some(Row { id: table.ids[position], amount: table.amounts[position], category: table.categories[position] })
+}
+
+/// Remove appended rows and their primary keys back to a checkpoint.
+pub fn truncate_table(mut table: Table, length: u64) {
+    assert length <= row_count(table)
+    for position in length..row_count(table) {
+        let _ = table.index.remove(table.ids[position])
+    }
+    table.ids.truncate(length)
+    table.amounts.truncate(length)
+    table.categories.truncate(length)
+}
+
+pub fn has_category(table: Table, threshold: u64) -> bool {
+    for category in table.categories {
+        if category >= threshold { return true }
+    }
+    false
 }
 
 /// Return the row with the specified primary key, if it exists.
@@ -93,4 +132,48 @@ test "sum reports overflow without affecting table contents" {
     assert sum_where_category(table, 0).is_none()
     assert sum_where_category(table, 2) == .Some(std.u64.MAX)
     assert lookup(table, 2) == .Some(Row { id: 2, amount: 1, category: 1 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_without_allocation(mut table: Table, row: Row) {
+    append_reserved(mut table, row)
+}
+
+test "prepared table append does not allocate" {
+    let table = new_table()
+    for i in 0..200 {
+        reserve_row(mut table)
+        append_without_allocation(mut table, Row { id: i, amount: i * 2, category: i % 10 })
+    }
+    assert row_count(table) == 200
+    assert lookup(table, 199) == .Some(Row { id: 199, amount: 398, category: 9 })
+}
+
+test "interleaved inserts and truncation preserve table invariants" {
+    let table = new_table()
+    let model: Vec<Row> = []
+    for iteration in 0..500 {
+        if iteration % 7 == 0 && !model.is_empty() {
+            let length = (iteration * 11) % model.len()
+            truncate_table(mut table, length)
+            model.truncate(length)
+        } else {
+            let id = (iteration * 131) % 97
+            let row = Row { id, amount: iteration * 3, category: iteration % 10 }
+            let exists = false
+            for expected in model {
+                if expected.id == id { exists = true }
+            }
+            assert insert(mut table, row) == !exists
+            if !exists { model.push(row) }
+        }
+        assert table.ids.len() == model.len()
+        assert table.amounts.len() == model.len()
+        assert table.categories.len() == model.len()
+        assert table.index.len() == model.len()
+        for position in 0..model.len() {
+            assert row_at(table, position) == .Some(model[position])
+            assert lookup(table, model[position].id) == .Some(model[position])
+        }
+    }
 }

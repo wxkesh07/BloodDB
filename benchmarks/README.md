@@ -31,3 +31,14 @@ The default dataset contains 100,000 rows. The point lookup workload contains 1,
 The database contents stay in memory. The SQL engines insert within an explicit transaction and execute SQL through Python. BloodDB calls its native engine API. The timed sections exclude input data generation and process startup. Set-oriented lookup queries show the SQL engines with one client call instead of one call per key.
 
 The results are useful for tracking this fixed schema and these operations. A direct comparison of general SQL execution or durable transactions requires equivalent BloodDB features.
+
+## SQL and persistent transactions (v0.2)
+
+The SQL benchmark uses fresh file-backed databases and identical SQL statements. Each database runs in a separate persistent worker process with one JSON response per statement. BloodDB uses its SQL CLI. The SQLite and DuckDB workers use the Python database APIs.
+
+```sh
+python benchmarks/sql_benchmark.py --blooddb build/blooddb --json-output benchmarks/sql-results.json --markdown-output benchmarks/SQL-RESULTS.md
+python benchmarks/sql_benchmark.py --blooddb build/blooddb --rows 100000 --json-output benchmarks/sql-results-100k.json --markdown-output benchmarks/SQL-RESULTS-100K.md
+```
+
+The suite measures bulk SQL insertion, durable commits, point queries, filtered aggregation, rollback, and reopen. It checks results after a forced process termination as an additional correctness gate. Process termination does not simulate sudden hardware power loss.

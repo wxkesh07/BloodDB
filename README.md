@@ -3,9 +3,9 @@
 </p>
 
 <h1 align="center">BloodDB</h1>
-<p align="center">An experimental embedded database engine written in Blood.</p>
+<p align="center">An embedded database engine written in Blood.</p>
 
-BloodDB explores fast, compact database execution for native applications and browsers. Its engine uses the Blood programming language. The project measures performance against SQLite and DuckDB with repeatable workloads and checks the results for correctness.
+BloodDB aims to become a competitive database for native applications and browsers. Its engine uses the Blood programming language. The project measures performance against SQLite and DuckDB with repeatable workloads and checks the results for correctness.
 
 ## Project goals
 
@@ -14,11 +14,13 @@ BloodDB explores fast, compact database execution for native applications and br
 - Compile the core engine for WebAssembly and native targets.
 - Publish measured results, the workloads and the software versions.
 
-## Development status
+## Releases
 
-BloodDB v0.1.0 is an early experimental engine. It stores integer amounts and categories in separate contiguous columns. A hash index maps each unique integer ID to its row position. The engine supports inserts, point lookups, row counts and filtered sums.
+BloodDB v0.1.0 introduced an in-memory columnar engine. It stores integer amounts and categories in separate contiguous columns. A hash index maps each unique integer ID to its row position.
 
-SQL compatibility, general schemas, persistence, transactions and crash recovery are future milestones.
+Version 0.2.0 adds SQL execution and persistent transactions. General schemas and wider SQL compatibility remain future milestones.
+
+See the [SQL reference](docs/SQL.md) and [product roadmap](docs/ROADMAP.md).
 
 ## Build
 
@@ -33,6 +35,24 @@ blood build --release -o build/blooddb
 ```
 
 The last command emits verified operation counts and timing fields as JSON.
+
+## SQL quick start
+
+```sh
+./build/blooddb sql events.bdb <<'SQL'
+CREATE TABLE events (id INTEGER PRIMARY KEY, amount BIGINT NOT NULL, category BIGINT NOT NULL);
+BEGIN;
+INSERT INTO events VALUES (1, 40, 2), (2, 60, 8);
+COMMIT;
+SELECT SUM(amount) FROM events WHERE category >= 5;
+SQL
+```
+
+Queries return JSON results. Changes outside explicit transactions commit automatically. The `:memory:` path starts an in-memory database session.
+
+Run the CLI integration tests with `python tests/sql_cli.py build/blooddb`.
+
+On Linux, run `python tests/memory_pressure.py build/blooddb` to verify that an allocation failure during a transaction preserves the previously committed file.
 
 ## Browser playground
 

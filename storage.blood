@@ -1,0 +1,210 @@
+namespace blooddb
+
+@derive(Copy)
+pub enum StorageError { Io, Corrupt, Conflict, CommitUncertain, Limit }
+
+// File format v1: magic, revision, schema flag, row count, row triples, CRC32C.
+// Every field is little-endian. The checksum covers every byte except itself.
+const SNAPSHOT_MAGIC: u64 = 0x014244444f4f4c42
+const SNAPSHOT_HEADER: u64 = 32
+const SNAPSHOT_OVERHEAD: u64 = 36
+pub const MAX_DATABASE_ROWS: u64 = 10000000
+const MAX_SNAPSHOT_BYTES: u64 = 240000036
+
+@derive(Copy)
+priv struct SnapshotInfo {
+    priv revision: u64,
+    priv created: bool,
+    priv count: u64,
+    priv checksum: u32,
+}
+
+priv struct Snapshot {
+    priv table: Table,
+    priv info: SnapshotInfo,
+}
+
+@derive(Copy)
+priv struct PublishedSnapshot {
+    priv revision: u64,
+    priv checksum: u32,
+    priv durable: bool,
+}
+
+priv fn empty_info() -> SnapshotInfo {
+    SnapshotInfo { revision: 0, created: false, count: 0, checksum: 0 }
+}
+
+priv fn snapshot_info(bytes: [u8]) -> SnapshotInfo fails { StorageError } {
+    if bytes.len() < SNAPSHOT_OVERHEAD { fail .Corrupt }
+    if std.bytes.load_u64_le(bytes, 0) != SNAPSHOT_MAGIC { fail .Corrupt }
+    let revision = std.bytes.load_u64_le(bytes, 8)
+    let schema = std.bytes.load_u64_le(bytes, 16)
+    let count = std.bytes.load_u64_le(bytes, 24)
+    if revision == 0 || schema > 1 || count > MAX_DATABASE_ROWS || (schema == 0 && count != 0) { fail .Corrupt }
+    if bytes.len() != SNAPSHOT_OVERHEAD + count * 24 { fail .Corrupt }
+    let checksum = std.bytes.load_u32_le(bytes, bytes.len() - 4)
+    if std.hash.crc32c(bytes[0..bytes.len() - 4]) != checksum { fail .Corrupt }
+    SnapshotInfo { revision, created: schema == 1, count, checksum }
+}
+
+priv fn encode_snapshot(table: Table, created: bool, revision: u64) -> std.bytes.Bytes fails { StorageError } {
+    let count = row_count(table)
+    if count > MAX_DATABASE_ROWS { fail .Limit }
+    let bytes = std.bytes.Bytes.with_capacity(SNAPSHOT_OVERHEAD + count * 24)
+    bytes.push_u64_le(SNAPSHOT_MAGIC)
+    bytes.push_u64_le(revision)
+    bytes.push_u64_le(if created { 1 } else { 0 })
+    bytes.push_u64_le(count)
+    for position in 0..count {
+        let .Some(row) = row_at(table, position) else { fail .Corrupt }
+        bytes.push_u64_le(row.id)
+        bytes.push_u64_le(row.amount)
+        bytes.push_u64_le(row.category)
+    }
+    let checksum = std.hash.crc32c(bytes.view_of())
+    bytes.push_u32_le(checksum)
+    bytes
+}
+
+priv fn decode_snapshot(bytes: [u8]) -> Snapshot fails { StorageError } {
+    let info = snapshot_info(bytes)?
+    let table = new_table()
+    for position in 0..info.count {
+        let at = SNAPSHOT_HEADER + position * 24
+        let id = std.bytes.load_u64_le(bytes, at)
+        let amount = std.bytes.load_u64_le(bytes, at + 8)
+        let category = std.bytes.load_u64_le(bytes, at + 16)
+        if !insert(mut table, Row { id, amount, category }) { fail .Corrupt }
+    }
+    Snapshot { table, info }
+}
+
+priv fn read_snapshot_bytes(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { StorageError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SNAPSHOT_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return .None },
+        _ => { fail .Io },
+    }
+    .Some(bytes)
+}
+
+priv fn load_snapshot(path: str) -> Snapshot needs { std.sys.Fs } fails { StorageError } {
+    if path == ":memory:" { return Snapshot { table: new_table(), info: empty_info() } }
+    let .Some(bytes) = read_snapshot_bytes(path)? else {
+        return Snapshot { table: new_table(), info: empty_info() }
+    }
+    decode_snapshot(bytes.view_of())?
+}
+
+/// Publish a full snapshot while excluding other writers. A stale writer never overwrites a newer revision.
+priv fn publish_snapshot(path: str, table: Table, created: bool, revision: u64, checksum: u32) -> PublishedSnapshot needs { std.sys.Fs } fails { StorageError } {
+    if revision == std.u64.MAX { fail .Limit }
+    let next_revision = revision + 1
+    if path == ":memory:" { return PublishedSnapshot { revision: next_revision, checksum: 0, durable: true } }
+    let lock = std.sys.Fs.lock_path(path) catch { _ => { fail .Io } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let existing = read_snapshot_bytes(path)?
+    if existing is .Some(bytes) {
+        let info = snapshot_info(bytes.view_of())?
+        if info.revision != revision || info.checksum != checksum { fail .Conflict }
+    } else if revision != 0 { fail .Conflict }
+
+    let bytes = encode_snapshot(table, created, next_revision)?
+    let next_checksum = std.bytes.load_u32_le(bytes.view_of(), bytes.len() - 4)
+    let staged = std.sys.AtomicFile.create(path, 384) catch { _ => { fail .Io } }
+    std.sys.AtomicFile.write_all(staged, bytes.view_of()) catch {
+        _ => {
+            std.sys.AtomicFile.abort(move staged)
+            fail .Io
+        },
+    }
+    let durable = try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, .Stable)?
+        true
+    } catch {
+        std.sys.AtomicCommitError.SyncDir { .. } => false,
+        _ => { fail .Io },
+    }
+    PublishedSnapshot { revision: next_revision, checksum: next_checksum, durable }
+}
+
+test "snapshot round trip and version validation" {
+    let table = new_table()
+    assert insert(mut table, Row { id: 29, amount: 81, category: 11 })
+    assert insert(mut table, Row { id: std.u64.MAX, amount: std.u64.MAX, category: 1 })
+    let bytes = encode_snapshot(table, true, 8)?
+    let snapshot = decode_snapshot(bytes.view_of())?
+    assert snapshot.info.revision == 8
+    assert snapshot.info.created
+    assert lookup(snapshot.table, 29) == .Some(Row { id: 29, amount: 81, category: 11 })
+    assert lookup(snapshot.table, std.u64.MAX) == .Some(Row { id: std.u64.MAX, amount: std.u64.MAX, category: 1 })
+    let short = try decode_snapshot(bytes.view_of()[0..bytes.len() - 1])
+    assert short.is_err()
+    bytes.set(34, 255)
+    let corrupted = try decode_snapshot(bytes.view_of())
+    assert corrupted.is_err()
+}
+
+test "snapshot rejects duplicate keys even with a valid checksum" {
+    let table = new_table()
+    assert insert(mut table, Row { id: 7, amount: 1, category: 2 })
+    assert insert(mut table, Row { id: 8, amount: 3, category: 4 })
+    let bytes = encode_snapshot(table, true, 1)?
+    bytes.put_u64_le(SNAPSHOT_HEADER + 24, 7)
+    let length = bytes.len()
+    let checksum = std.hash.crc32c(bytes.view_of()[0..length - 4])
+    bytes.put_u32_le(length - 4, checksum)
+    let rejected = try decode_snapshot(bytes.view_of())
+    assert rejected.is_err()
+}
+
+priv layer RejectFileSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "injected file sync failure" }
+    }
+    ..
+}
+
+priv layer RejectDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "injected directory sync failure" }
+    }
+    ..
+}
+
+test "failure before publication retains old data and permits retry" {
+    provide { std.sys.MemFs } {
+        let db = open_database("events.bdb")?
+        assert db_create(mut db)?
+        assert db_begin(mut db)
+        assert db_insert_many(mut db, [Row { id: 1, amount: 5, category: 9 }])?
+        provide { RejectFileSync } {
+            let result = try db_commit(mut db)
+            assert result is .Err(.Io)
+        }
+        let before = open_database("events.bdb")?
+        assert db_count(before) == 0
+        assert db_count(db) == 1
+        assert db_commit(mut db)?
+        let after = open_database("events.bdb")?
+        assert db_count(after) == 1
+    }
+}
+
+test "failure after publication preserves new data and ends transaction" {
+    provide { std.sys.MemFs } {
+        let db = open_database("events.bdb")?
+        assert db_create(mut db)?
+        provide { RejectDirectorySync } {
+            let result = try db_insert_many(mut db, [Row { id: 1, amount: 5, category: 9 }])
+            assert result is .Err(.CommitUncertain)
+        }
+        assert db_count(db) == 1
+        assert !db_rollback(mut db)
+        let after = open_database("events.bdb")?
+        assert db_count(after) == 1
+        assert db_insert_many(mut db, [Row { id: 2, amount: 11, category: 3 }])?
+        let latest = open_database("events.bdb")?
+        assert db_count(latest) == 2
+    }
+}

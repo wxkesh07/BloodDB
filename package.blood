@@ -1,6 +1,6 @@
 Package {
     name: "blooddb"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.28"
     entry: "blooddb.main"
     ffi: Ffi { symbols: ["blooddb_create", "blooddb_drop", "blooddb_insert", "blooddb_lookup", "blooddb_count", "blooddb_sum", "blooddb_sum_checked"] }

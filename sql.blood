@@ -1,0 +1,378 @@
+namespace blooddb
+
+@derive(Copy, std.Eq)
+pub enum SqlProjection {
+    Id,
+    Amount,
+    Category,
+    All,
+}
+
+@derive(Copy, std.Eq)
+pub struct SqlSelect {
+    pub projection: SqlProjection,
+    pub id: u64,
+}
+
+@derive(std.Eq)
+pub enum SqlStatement {
+    Create,
+    Insert { rows: Vec<Row> },
+    Count,
+    Sum { threshold: u64, zero_for_empty: bool },
+    Select { query: SqlSelect },
+    Begin,
+    Commit,
+    Rollback,
+}
+
+@derive(Copy, std.Eq)
+pub enum SqlError {
+    Syntax { offset: u64 },
+    InvalidInteger { offset: u64 },
+}
+
+/// One response for each SQL statement. Result cells contain unsigned integers or SQL NULL.
+@derive(std.Json)
+pub struct SqlResult {
+    pub ok: bool,
+    pub rows: Vec<Vec<Option<u64>>>,
+    pub error: str,
+}
+
+priv fn sql_skip_space(bytes: [u8], mut position: u64) {
+    while position < bytes.len() && std.text.is_ascii_space(bytes[position]) {
+        position += 1
+    }
+}
+
+priv fn sql_accept_word(bytes: [u8], mut position: u64, word: str) -> bool {
+    sql_skip_space(bytes, mut position)
+    let end = position + word.len()
+    if end > bytes.len() { return false }
+    if !std.bytes.eq_ignore_ascii_case(bytes, position, end, word) { return false }
+    if end < bytes.len() && (std.text.is_ascii_alnum(bytes[end]) || bytes[end] == '_') { return false }
+    position = end
+    true
+}
+
+priv fn sql_expect_word(bytes: [u8], mut position: u64, word: str) fails { SqlError } {
+    if !sql_accept_word(bytes, mut position, word) { fail .Syntax { offset: position } }
+}
+
+priv fn sql_accept_symbol(bytes: [u8], mut position: u64, symbol: u8) -> bool {
+    sql_skip_space(bytes, mut position)
+    if position >= bytes.len() || bytes[position] != symbol { return false }
+    position += 1
+    true
+}
+
+priv fn sql_expect_symbol(bytes: [u8], mut position: u64, symbol: u8) fails { SqlError } {
+    if !sql_accept_symbol(bytes, mut position, symbol) { fail .Syntax { offset: position } }
+}
+
+priv fn sql_number(bytes: [u8], mut position: u64) -> u64 fails { SqlError } {
+    sql_skip_space(bytes, mut position)
+    let start = position
+    if position == bytes.len() || !std.text.is_ascii_digit(bytes[position]) { fail .InvalidInteger { offset: start } }
+    let value = std.bytes.parse_u64(bytes, 10, mut position) catch {
+        _ => { fail .InvalidInteger { offset: start } }
+    }
+    value
+}
+
+priv fn sql_integer_type(bytes: [u8], mut position: u64) fails { SqlError } {
+    if sql_accept_word(bytes, mut position, "integer") { return }
+    if sql_accept_word(bytes, mut position, "bigint") { return }
+    if sql_accept_word(bytes, mut position, "int") { return }
+    if sql_accept_word(bytes, mut position, "ubigint") { return }
+    fail .Syntax { offset: position }
+}
+
+priv fn sql_optional_not_null(bytes: [u8], mut position: u64) fails { SqlError } {
+    if sql_accept_word(bytes, mut position, "not") { sql_expect_word(bytes, mut position, "null")? }
+}
+
+priv fn sql_create(bytes: [u8], mut position: u64) -> SqlStatement fails { SqlError } {
+    sql_expect_word(bytes, mut position, "table")?
+    sql_expect_word(bytes, mut position, "events")?
+    sql_expect_symbol(bytes, mut position, '(')?
+    sql_expect_word(bytes, mut position, "id")?
+    sql_integer_type(bytes, mut position)?
+    sql_optional_not_null(bytes, mut position)?
+    sql_expect_word(bytes, mut position, "primary")?
+    sql_expect_word(bytes, mut position, "key")?
+    sql_expect_symbol(bytes, mut position, ',')?
+    sql_expect_word(bytes, mut position, "amount")?
+    sql_integer_type(bytes, mut position)?
+    sql_optional_not_null(bytes, mut position)?
+    sql_expect_symbol(bytes, mut position, ',')?
+    sql_expect_word(bytes, mut position, "category")?
+    sql_integer_type(bytes, mut position)?
+    sql_optional_not_null(bytes, mut position)?
+    sql_expect_symbol(bytes, mut position, ')')?
+    .Create
+}
+
+priv fn sql_columns(bytes: [u8], mut position: u64) fails { SqlError } {
+    sql_expect_word(bytes, mut position, "id")?
+    sql_expect_symbol(bytes, mut position, ',')?
+    sql_expect_word(bytes, mut position, "amount")?
+    sql_expect_symbol(bytes, mut position, ',')?
+    sql_expect_word(bytes, mut position, "category")?
+}
+
+priv fn sql_insert(bytes: [u8], mut position: u64) -> SqlStatement fails { SqlError } {
+    sql_expect_word(bytes, mut position, "into")?
+    sql_expect_word(bytes, mut position, "events")?
+    if sql_accept_symbol(bytes, mut position, '(') {
+        sql_columns(bytes, mut position)?
+        sql_expect_symbol(bytes, mut position, ')')?
+    }
+    sql_expect_word(bytes, mut position, "values")?
+    let rows: Vec<Row> = []
+    loop {
+        sql_expect_symbol(bytes, mut position, '(')?
+        let id = sql_number(bytes, mut position)?
+        sql_expect_symbol(bytes, mut position, ',')?
+        let amount = sql_number(bytes, mut position)?
+        sql_expect_symbol(bytes, mut position, ',')?
+        let category = sql_number(bytes, mut position)?
+        sql_expect_symbol(bytes, mut position, ')')?
+        rows.push(Row { id, amount, category })
+        if !sql_accept_symbol(bytes, mut position, ',') { break }
+    }
+    .Insert(move rows)
+}
+
+priv fn sql_from_events(bytes: [u8], mut position: u64) fails { SqlError } {
+    sql_expect_word(bytes, mut position, "from")?
+    sql_expect_word(bytes, mut position, "events")?
+}
+
+priv fn sql_sum_expression(bytes: [u8], mut position: u64) fails { SqlError } {
+    sql_expect_symbol(bytes, mut position, '(')?
+    sql_expect_word(bytes, mut position, "amount")?
+    sql_expect_symbol(bytes, mut position, ')')?
+}
+
+priv fn sql_sum_select(bytes: [u8], mut position: u64, zero_for_empty: bool) -> SqlStatement fails { SqlError } {
+    sql_from_events(bytes, mut position)?
+    let threshold: u64 = 0
+    if sql_accept_word(bytes, mut position, "where") {
+        sql_expect_word(bytes, mut position, "category")?
+        sql_skip_space(bytes, mut position)
+        if position + 2 > bytes.len() || bytes[position] != '>' || bytes[position + 1] != '=' { fail .Syntax { offset: position } }
+        position += 2
+        threshold = sql_number(bytes, mut position)?
+    }
+    .Sum { threshold, zero_for_empty }
+}
+
+priv fn sql_select(bytes: [u8], mut position: u64) -> SqlStatement fails { SqlError } {
+    if sql_accept_word(bytes, mut position, "count") {
+        sql_expect_symbol(bytes, mut position, '(')?
+        sql_expect_symbol(bytes, mut position, '*')?
+        sql_expect_symbol(bytes, mut position, ')')?
+        sql_from_events(bytes, mut position)?
+        return .Count
+    }
+    if sql_accept_word(bytes, mut position, "sum") {
+        sql_sum_expression(bytes, mut position)?
+        return sql_sum_select(bytes, mut position, false)?
+    }
+    if sql_accept_word(bytes, mut position, "coalesce") {
+        sql_expect_symbol(bytes, mut position, '(')?
+        sql_expect_word(bytes, mut position, "sum")?
+        sql_sum_expression(bytes, mut position)?
+        sql_expect_symbol(bytes, mut position, ',')?
+        if sql_number(bytes, mut position)? != 0 { fail .Syntax { offset: position } }
+        sql_expect_symbol(bytes, mut position, ')')?
+        return sql_sum_select(bytes, mut position, true)?
+    }
+    let projection: SqlProjection = if sql_accept_symbol(bytes, mut position, '*') {
+        .All
+    } else if sql_accept_word(bytes, mut position, "id") {
+        if sql_accept_symbol(bytes, mut position, ',') {
+            sql_expect_word(bytes, mut position, "amount")?
+            sql_expect_symbol(bytes, mut position, ',')?
+            sql_expect_word(bytes, mut position, "category")?
+            .All
+        } else { .Id }
+    } else if sql_accept_word(bytes, mut position, "amount") {
+        .Amount
+    } else if sql_accept_word(bytes, mut position, "category") {
+        .Category
+    } else { fail .Syntax { offset: position } }
+    sql_from_events(bytes, mut position)?
+    sql_expect_word(bytes, mut position, "where")?
+    sql_expect_word(bytes, mut position, "id")?
+    sql_expect_symbol(bytes, mut position, '=')?
+    let id = sql_number(bytes, mut position)?
+    .Select(SqlSelect { projection, id })
+}
+
+priv fn sql_parse_statement(text: str) -> SqlStatement fails { SqlError } {
+    let bytes: [u8] = text
+    let position: u64 = 0
+    let statement: SqlStatement = if sql_accept_word(bytes, mut position, "create") {
+        sql_create(bytes, mut position)?
+    } else if sql_accept_word(bytes, mut position, "insert") {
+        sql_insert(bytes, mut position)?
+    } else if sql_accept_word(bytes, mut position, "select") {
+        sql_select(bytes, mut position)?
+    } else if sql_accept_word(bytes, mut position, "begin") {
+        let _ = sql_accept_word(bytes, mut position, "transaction")
+        .Begin
+    } else if sql_accept_word(bytes, mut position, "commit") {
+        let _ = sql_accept_word(bytes, mut position, "transaction")
+        .Commit
+    } else if sql_accept_word(bytes, mut position, "rollback") {
+        let _ = sql_accept_word(bytes, mut position, "transaction")
+        .Rollback
+    } else { fail .Syntax { offset: position } }
+    let _ = sql_accept_symbol(bytes, mut position, ';')
+    sql_skip_space(bytes, mut position)
+    if position != bytes.len() { fail .Syntax { offset: position } }
+    statement
+}
+
+/// Parse exactly one statement for the events table, with optional terminal semicolon.
+pub fn parse_sql(text: str) -> Result<SqlStatement, SqlError> {
+    try sql_parse_statement(text)
+}
+
+priv fn sql_project(row: Row, projection: SqlProjection) -> Vec<Option<u64>> {
+    match projection {
+        .Id => [.Some(row.id)],
+        .Amount => [.Some(row.amount)],
+        .Category => [.Some(row.category)],
+        .All => [.Some(row.id), .Some(row.amount), .Some(row.category)],
+    }
+}
+
+priv fn sql_success(move rows: Vec<Vec<Option<u64>>>) -> SqlResult {
+    SqlResult { ok: true, rows, error: "" }
+}
+
+priv fn sql_failure(move error: str) -> SqlResult {
+    SqlResult { ok: false, rows: [], error }
+}
+
+priv fn sql_execute_statement(mut db: Database, statement: SqlStatement) -> SqlResult needs { std.sys.Fs } fails { StorageError } {
+    match statement {
+        .Create => {
+            if db_create(mut db)? { sql_success([]) } else { sql_failure("Table events already exists.") }
+        },
+        .Insert(rows) => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            if db_insert_many(mut db, rows.view_of())? { sql_success([]) } else { sql_failure("Duplicate primary key.") }
+        },
+        .Count => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            sql_success([[.Some(db_count(db))]])
+        },
+        .Sum { threshold, zero_for_empty } => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            if !zero_for_empty && !db_has_category(db, threshold) {
+                return sql_success([[.None]])
+            }
+            let .Some(total) = db_sum(db, threshold) else { return sql_failure("SUM exceeds the unsigned 64-bit range.") }
+            sql_success([[.Some(total)]])
+        },
+        .Select(query) => {
+            if !db_has_table(db) { return sql_failure("Table events does not exist.") }
+            if db_lookup(db, query.id) is .Some(row) {
+                sql_success([sql_project(row, query.projection)])
+            } else { sql_success([]) }
+        },
+        .Begin => {
+            if db_begin(mut db) { sql_success([]) } else { sql_failure("A transaction is already active.") }
+        },
+        .Commit => {
+            if db_commit(mut db)? { sql_success([]) } else { sql_failure("No active transaction.") }
+        },
+        .Rollback => {
+            if db_rollback(mut db) { sql_success([]) } else { sql_failure("No active transaction.") }
+        },
+    }
+}
+
+/// Execute a SQL statement against the database, with a structured success or error response.
+pub fn execute_sql(mut db: Database, statement: str) -> SqlResult needs { std.sys.Fs } {
+    let parsed = match parse_sql(statement) {
+        .Ok(value) => value,
+        .Err(.Syntax { offset }) => { return sql_failure("Unsupported or invalid SQL syntax at byte $offset.") },
+        .Err(.InvalidInteger { offset }) => { return sql_failure("Expected an unsigned 64-bit integer at byte $offset.") },
+    }
+    sql_execute_statement(mut db, parsed) catch {
+        StorageError.Io => sql_failure("Database input or output failed."),
+        StorageError.Corrupt => sql_failure("Database data is corrupt."),
+        StorageError.Conflict => sql_failure("Database changed since it was opened."),
+        StorageError.CommitUncertain => sql_failure("Commit status is uncertain. Reopen the database."),
+        StorageError.Limit => sql_failure("Database storage limit exceeded."),
+    }
+}
+
+test "SQL parse fixed schema and multirow values" {
+    assert parse_sql("CREATE TABLE events(id INTEGER PRIMARY KEY, amount BIGINT NOT NULL, category BIGINT NOT NULL)") == .Ok(.Create)
+    assert parse_sql(" Insert Into events(ID, amount, category) Values (4, 25, 8), (7, 60, 9);  ") == .Ok(.Insert([Row { id: 4, amount: 25, category: 8 }, Row { id: 7, amount: 60, category: 9 }]))
+}
+
+test "SQL parse queries and transaction commands" {
+    assert parse_sql(" SELECT count(*) FROM events; ") == .Ok(.Count)
+    assert parse_sql("select coalesce(sum(amount),0) from events where category >= 9") == .Ok(.Sum { threshold: 9, zero_for_empty: true })
+    assert parse_sql("select sum(amount) from events") == .Ok(.Sum { threshold: 0, zero_for_empty: false })
+    assert parse_sql("SELECT id, amount, category FROM events WHERE id=42") == .Ok(.Select(SqlSelect { projection: .All, id: 42 }))
+    assert parse_sql("SELECT amount FROM events WHERE id = 42") == .Ok(.Select(SqlSelect { projection: .Amount, id: 42 }))
+    assert parse_sql("begin transaction;") == .Ok(.Begin)
+    assert parse_sql("commit") == .Ok(.Commit)
+    assert parse_sql("rollback;") == .Ok(.Rollback)
+}
+
+test "SQL rejects invalid or unsupported syntax" {
+    assert parse_sql("create table invalid(id int primary key,amount int,category int)").is_err()
+    assert parse_sql("insert into events values (1,2)").is_err()
+    assert parse_sql("insert into events values (1,-2,3)").is_err()
+    assert parse_sql("insert into events values (18446744073709551616,2,3)").is_err()
+    assert parse_sql("select amount from events where id = 3; commit").is_err()
+    assert parse_sql("select amountx from events where id = 3").is_err()
+    assert parse_sql("select sum(amount) from events where category > = 3").is_err()
+    assert parse_sql("select sum(amount) from events invalid").is_err()
+}
+
+test "SQL transactions preserve statement atomicity and support rollback" {
+    provide { std.sys.MemFs } {
+        let db = open_database(":memory:")?
+        assert !execute_sql(mut db, "SELECT COUNT(*) FROM events").ok
+        assert execute_sql(mut db, "CREATE TABLE events (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL, category BIGINT NOT NULL)").ok
+        assert execute_sql(mut db, "BEGIN TRANSACTION").ok
+        assert execute_sql(mut db, "INSERT INTO events VALUES (1,2,3),(4,5,6)").ok
+        assert !execute_sql(mut db, "INSERT INTO events VALUES (9,10,11),(1,80,60)").ok
+        assert !execute_sql(mut db, "INSERT INTO events VALUES (8,9,10),(12,13,)").ok
+        assert execute_sql(mut db, "SELECT COUNT(*) FROM events").rows == [[.Some(2)]]
+        assert execute_sql(mut db, "SELECT * FROM events WHERE id = 4").rows == [[.Some(4), .Some(5), .Some(6)]]
+        assert execute_sql(mut db, "SELECT id FROM events WHERE id = 9").rows.is_empty()
+        assert execute_sql(mut db, "COMMIT").ok
+        assert execute_sql(mut db, "BEGIN").ok
+        assert execute_sql(mut db, "INSERT INTO events VALUES (3,4,5)").ok
+        assert execute_sql(mut db, "ROLLBACK").ok
+        assert execute_sql(mut db, "SELECT COUNT(*) FROM events").rows == [[.Some(2)]]
+        assert !execute_sql(mut db, "COMMIT").ok
+    }
+}
+
+test "SQL sum distinguishes NULL from zero and JSON encodes integers" {
+    provide { std.sys.MemFs } {
+        let db = open_database(":memory:")?
+        assert execute_sql(mut db, "CREATE TABLE events (id INT PRIMARY KEY, amount INT, category INT)").ok
+        assert execute_sql(mut db, "SELECT SUM(amount) FROM events").rows == [[.None]]
+        assert execute_sql(mut db, "SELECT COALESCE(SUM(amount),0) FROM events").rows == [[.Some(0)]]
+        assert execute_sql(mut db, "INSERT INTO events VALUES(8,0,3)").ok
+        assert execute_sql(mut db, "SELECT SUM(amount) FROM events WHERE category >= 3").rows == [[.Some(0)]]
+        let response = execute_sql(mut db, "SELECT * FROM events WHERE id = 8")
+        assert std.json.encode(response) == "{\"ok\":true,\"rows\":[[8,0,3]],\"error\":\"\"}"
+        let response = execute_sql(mut db, "SELECT SUM(amount) FROM events WHERE category >= 4")
+        assert std.json.encode(response) == "{\"ok\":true,\"rows\":[[null]],\"error\":\"\"}"
+    }
+}
