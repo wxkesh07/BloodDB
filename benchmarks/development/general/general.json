@@ -1,0 +1,15 @@
+{
+  "differential_statements": 2000,
+  "concurrent_commits": 80,
+  "rows_exact": 100000,
+  "load_seconds": 0.47804370299991206,
+  "verification_seconds": 2.3712067800001932,
+  "lookup_1000_seconds": 0.11832401500032574,
+  "incremental_commit_seconds": 0.005886269000257016,
+  "incremental_wal_bytes": 68,
+  "checkpoint_bytes": 5033557,
+  "crash_attempts": 6,
+  "crash_old": 1,
+  "crash_new": 5,
+  "corruption_cases": 4
+}

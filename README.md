@@ -69,6 +69,17 @@ python tests/bulk_stress.py build/blooddb --rows 1000000 --lookups 5000
 
 The differential suite compares results to SQLite, tests competing writers and interrupts commits using disposable databases. The bulk suite checks every reopened row. See [SQL documentation](docs/SQL.md) and [verification results](docs/VERIFICATION.md). BloodDB is still experimental; these capabilities do not provide general SQL compatibility or enterprise-ready durability.
 
+## Development: general SQL, incremental WAL and concurrent sessions
+
+The experimental `general` mode adds arbitrary typed tables, primary keys,
+NULL, joins, grouping, checksummed incremental redo and checkpoints, and
+optimistic snapshot transactions. A limited PostgreSQL protocol gateway
+supports real psycopg clients. The original `sql` mode and file format remain
+unchanged.
+
+See the [general SQL and gateway reference](docs/GENERAL.md) for examples,
+verification commands, and explicit compatibility and durability limits. See [actual general-engine test results](docs/GENERAL-VERIFICATION.md).
+
 ## Browser playground
 
 Compile the WebAssembly module with the browser-compatible target and start a local HTTP server from the project root.

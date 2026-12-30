@@ -1,5 +1,7 @@
 # CRUD and stress development verification
 
+Historical fixed-schema results. See [new general-engine verification](GENERAL-VERIFICATION.md) for the subsequent WAL, general SQL and gateway work.
+
 **Status:** tested development branch, not a complete 0.3 milestone or production release.
 
 Base: main `f71064ea9380f806f2a8051ca394625c7bea606f` (BloodDB 0.2.0).

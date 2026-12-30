@@ -1,0 +1,1 @@
+PASS: TLS verify-full, authentication rejection, binary/text parameters and prepared queries, concurrent commits, rollback, NULL

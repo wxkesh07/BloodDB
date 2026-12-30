@@ -1,0 +1,60 @@
+SQL CLI and persistence integration checks passed.
+Memory-limited writer failed safely; the committed snapshot was unchanged.
+{
+  "seed": 713,
+  "memory": {
+    "statements": 3000,
+    "transactions": 100,
+    "rollbacks": 19,
+    "duplicate_rejections": 196
+  },
+  "persistent": {
+    "statements": 3000,
+    "transactions": 100,
+    "rollbacks": 23,
+    "duplicate_rejections": 155
+  },
+  "writer_races": {
+    "writers": 40,
+    "races": 10,
+    "committed": 10,
+    "conflicts": 30
+  },
+  "stale_destructive_writer": {
+    "conflict_rejected": true,
+    "rollback_restored_session": true
+  },
+  "process_crash_recovery": {
+    "process_crashes": 12,
+    "acknowledged_commits": 6
+  },
+  "in_flight_commit_recovery": {
+    "interrupted_commit_attempts": 12,
+    "old_snapshot": 11,
+    "new_snapshot": 1
+  },
+  "csv_migration": {
+    "exported_rows": 2,
+    "atomic_failed_imports": 2,
+    "sqlite_imported_rows": 2
+  },
+  "seconds": 3.76,
+  "status": "passed"
+}
+{
+  "status": "passed",
+  "rows": 1000000,
+  "point_lookups": 5000,
+  "full_rows_verified": 1000000,
+  "seed": 713,
+  "batch": 10000,
+  "snapshot_bytes": 24000036,
+  "snapshot_sha256": "83fc97554297358318f1b3597aee32cc28069a3cfcebf222a96aa3e48cc906c7",
+  "seconds": {
+    "load_and_commit": 1.952,
+    "reopen_count": 0.304,
+    "point_lookups": 0.517,
+    "aggregate_including_oracle": 0.065,
+    "full_scan_and_verification": 1.093
+  }
+}

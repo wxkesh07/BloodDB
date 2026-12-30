@@ -2,11 +2,12 @@ namespace blooddb
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "general" { return g_run_session(args[1]) }
     if args.len() == 2 && args[0] == "sql" {
         return run_sql_session(args[1])
     }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out("Usage:\n  blooddb benchmark <rows> <lookups> <threshold>\n  blooddb sql <database-path | :memory:>\n") catch { std.sys.IoError { .. } => { return 1 } }
+        std.sys.Stdio.write_out("Usage:\n  blooddb benchmark <rows> <lookups> <threshold>\n  blooddb sql <database-path | :memory:>\n  blooddb general <journal-path | :memory:>\n") catch { std.sys.IoError { .. } => { return 1 } }
         return 0
     }
     if args.len() != 4 || args[0] != "benchmark" {

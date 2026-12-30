@@ -17,12 +17,14 @@ class BloodDBError(RuntimeError):
 
 
 class Connection:
-    def __init__(self, executable, database=":memory:", timeout=30):
+    def __init__(self, executable, database=":memory:", timeout=30, mode="sql"):
         if timeout <= 0:
             raise ValueError("timeout must be positive")
+        if mode not in ("sql", "general"):
+            raise ValueError("mode must be sql or general")
         self.timeout = timeout
         self.process = subprocess.Popen(
-            [str(Path(executable).resolve()), "sql", str(database)],
+            [str(Path(executable).resolve()), mode, str(database)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
             text=True, encoding="utf-8", bufsize=1,
         )
@@ -39,6 +41,10 @@ class Connection:
 
     def execute(self, sql):
         """Execute one statement; return row arrays, or raise BloodDBError."""
+        return self.execute_response(sql)["rows"]
+
+    def execute_response(self, sql):
+        """Return the complete structured native reply."""
         if not isinstance(sql, str) or not sql.strip() or "\n" in sql or "\r" in sql:
             raise ValueError("a nonempty, single-line SQL statement is required")
         if self.process.poll() is not None or self.process.stdin.closed:
@@ -63,7 +69,7 @@ class Connection:
             raise BloodDBError("Invalid engine response; reopen and inspect database before retrying") from exc
         if not response["ok"]:
             raise BloodDBError(response["error"])
-        return response["rows"]
+        return response
 
     def abort(self):
         """Terminate the native process. An in-flight commit may have published."""

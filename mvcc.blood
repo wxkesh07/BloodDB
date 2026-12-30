@@ -1,0 +1,109 @@
+namespace blooddb
+
+// Snapshot isolation with optimistic row-level rebase for explicit transactions.
+// A stale transaction can publish disjoint writes to existing PK tables, but
+// every intervening committed revision is checked for changes to its write set.
+// Schema changes and stale writes to keyless tables conservatively conflict.
+priv struct GWrite { table: str, key: str, expected: Option<Vec<GCell>>, desired: Option<Vec<GCell>> }
+priv struct GRebase { catalog: GCatalog, statements: Vec<str> }
+
+priv fn g_key_row(table: GTable, key: str) -> Option<Vec<GCell>> {
+    if table.keys.lookup(key) is .Some(position) { return .Some(table.rows[position].clone()) }
+    .None
+}
+priv fn g_changes(base: GCatalog, working: GCatalog) -> Vec<GWrite> fails { GeneralError } {
+    if base.tables.len() != working.tables.len() { fail .Conflict }
+    let writes: Vec<GWrite> = []
+    for i in 0..base.tables.len() {
+        let before = base.tables[i]
+        let after = working.tables[i]
+        if before.name != after.name || before.columns != after.columns { fail .Conflict }
+        if before.rows == after.rows { continue }
+        let pk = false
+        for column in before.columns { if column.primary { pk = true } }
+        if !pk { fail .Conflict }
+        for key in before.keys.keys_view() {
+            let expected = g_key_row(before, key)
+            let desired = g_key_row(after, key)
+            if expected != desired {
+                writes.push(GWrite {table: before.name.clone(), key: key.clone(), expected, desired})
+            }
+        }
+        for key in after.keys.keys_view() {
+            if !before.keys.contains(key) {
+                writes.push(GWrite {table: before.name.clone(), key: key.clone(), expected: .None, desired: g_key_row(after,key)})
+            }
+        }
+        if writes.len() > 100000 { fail .Limit }
+    }
+    writes
+}
+priv fn g_literal(cell: GCell) -> str {
+    if cell is .Text(value) {
+        let escaped = value.replace("'", "''")
+        return "'$escaped'"
+    }
+    g_cell_json(cell)
+}
+priv fn g_write_sql(table: GTable, write: GWrite) -> str fails { GeneralError } {
+    let pk: Option<u64> = .None
+    for i in 0..table.columns.len() { if table.columns[i].primary { pk = .Some(i) } }
+    let .Some(index) = pk else { fail .Conflict }
+    let keyname = table.columns[index].name
+    let name = table.name
+    if write.desired is .Some(row) {
+        if write.expected.is_none() {
+            let sql = "INSERT INTO $name VALUES ("
+            for i in 0..row.len() {
+                if i != 0 { sql.push(",") }
+                sql.push(g_literal(row[i]))
+            }
+            sql.push(")")
+            return sql
+        }
+        let sql = "UPDATE $name SET "
+        let first = true
+        for i in 0..row.len() {
+            if i == index { continue }
+            if !first { sql.push(",") }
+            first = false
+            sql.push(table.columns[i].name)
+            sql.push("=")
+            sql.push(g_literal(row[i]))
+        }
+        if first { fail .Conflict }
+        let literal = g_literal(row[index])
+        sql.push(" WHERE $keyname=$literal")
+        return sql
+    }
+    let .Some(row) = write.expected else { fail .Conflict }
+    let literal = g_literal(row[index])
+    "DELETE FROM $name WHERE $keyname=$literal"
+}
+priv fn g_rebase(path: str, base: GCatalog, working: GCatalog, previous: GHead, latest: GHead) -> GRebase needs { std.sys.Fs } fails { GeneralError } {
+    if latest.revision <= previous.revision || latest.revision - previous.revision > 1000 { fail .Conflict }
+    let writes = g_changes(base, working)?
+    let catalog = base.clone()
+    let head = previous
+    while head.revision < latest.revision {
+        head = g_replay_segment(path, mut catalog, head)?
+        // Check every intermediate committed state, not just the final values:
+        // updates followed by restoration in separate commits still conflict.
+        for write in writes {
+            let index = g_table_index(catalog, write.table) catch { _ => { fail .Conflict } }
+            if g_key_row(catalog.tables[index], write.key) != write.expected { fail .Conflict }
+        }
+    }
+    if head != latest { fail .Corrupt }
+    let statements: Vec<str> = []
+    let total: u64 = 0
+    for write in writes {
+        let i = g_table_index(catalog, write.table)?
+        let sql = g_write_sql(catalog.tables[i], write)?
+        total += sql.len()
+        if total > 8 * 1024 * 1024 { fail .Limit }
+        let _ = g_statement(mut catalog, sql)?
+        statements.push(move sql)
+    }
+    GRebase {catalog, statements}
+}
