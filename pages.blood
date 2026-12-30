@@ -1,0 +1,146 @@
+namespace blooddb
+
+// Version 2 checkpoint: fixed-size individually checksummed pages, carrying
+// typed, length-delimited values. Legacy JSON checkpoints are still readable.
+// Pages are a durable checkpoint representation, not yet a random-I/O buffer pool.
+const GPAGE_MAGIC: u64 = 0x02504e5345474442
+const GPAGE_SIZE: u64 = 16384
+const GPAGE_PAYLOAD: u64 = 16372
+const GPAGE_HEADER: u64 = 40
+
+priv fn g_put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+priv fn g_get_text(mut reader: std.bytes.Reader) -> str fails { GeneralError } {
+    let .Some(size) = reader.u32_le() else { fail .Corrupt }
+    if size > 4 * 1024 * 1024 { fail .Corrupt }
+    let .Some(data) = reader.take(size.to_u64()) else { fail .Corrupt }
+    std.text.from_utf8_slice(data) catch { _ => { fail .Corrupt } }
+}
+priv fn g_put_cell(mut out: std.bytes.Bytes, cell: GCell) {
+    match cell {
+        .Null => out.push_byte(0),
+        .Integer(n) => {
+            if n >= 0 { out.push_byte(1); out.push_u64_le(n.to_u64()) }
+            else { out.push_byte(2); out.push_u64_le((-(n+1)).to_u64()) }
+        },
+        .Text(text) => { out.push_byte(3); g_put_text(mut out,text) },
+        .Boolean(value) => out.push_byte(if value { 5 } else { 4 }),
+    }
+}
+priv fn g_get_cell(mut reader: std.bytes.Reader) -> GCell fails { GeneralError } {
+    let .Some(tag) = reader.u8() else { fail .Corrupt }
+    if tag == 0 { return .Null }
+    if tag == 1 || tag == 2 {
+        let .Some(magnitude) = reader.u64_le() else { fail .Corrupt }
+        if magnitude > 9223372036854775807 { fail .Corrupt }
+        let n = magnitude.to_i64()
+        return .Integer(if tag == 1 { n } else { -n - 1 })
+    }
+    if tag == 3 { return .Text(g_get_text(mut reader)?) }
+    if tag == 4 || tag == 5 { return .Boolean(tag == 5) }
+    fail .Corrupt
+}
+priv fn g_pack_checkpoint(catalog: GCatalog, head: GHead) -> std.bytes.Bytes fails { GeneralError } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(catalog.tables.len().to_u32())
+    for table in catalog.tables {
+        g_put_text(mut payload,table.name)
+        payload.push_u32_le(table.columns.len().to_u32())
+        for column in table.columns {
+            g_put_text(mut payload,column.name)
+            payload.push_byte(match column.kind { .Integer => 1, .Text => 2, .Boolean => 3 })
+            payload.push_byte(if column.nullable { 1 } else { 0 })
+            payload.push_byte(if column.primary { 1 } else { 0 })
+        }
+        payload.push_u64_le(table.rows.len())
+        for row in table.rows {
+            for cell in row { g_put_cell(mut payload,cell) }
+            if payload.len() > GCHECK_MAX { fail .Limit }
+        }
+    }
+    let pages = (payload.len() + GPAGE_PAYLOAD - 1) / GPAGE_PAYLOAD
+    if pages * GPAGE_SIZE + GPAGE_HEADER > GCHECK_MAX { fail .Limit }
+    let out = std.bytes.Bytes.with_capacity(pages * GPAGE_SIZE + GPAGE_HEADER)
+    out.push_u64_le(GPAGE_MAGIC)
+    out.push_u64_le(head.revision)
+    out.push_u32_le(head.checksum)
+    out.push_u64_le(payload.len())
+    out.push_u64_le(pages)
+    out.push_u32_le(std.hash.crc32c(out.view_of()))
+    for i in 0..pages {
+        let start = out.len()
+        let from = i * GPAGE_PAYLOAD
+        let length = std.num.min(GPAGE_PAYLOAD,payload.len()-from)
+        out.push_u32_le(i.to_u32())
+        out.push_u32_le(length.to_u32())
+        out.push_bytes(payload.view_range(from,from+length))
+        out.resize(start + GPAGE_SIZE - 4,0)
+        let crc = std.hash.crc32c(out.view_range(start,out.len()))
+        out.push_u32_le(crc)
+    }
+    out
+}
+priv fn g_unpack_checkpoint(data: [u8]) -> GCheckpoint fails { GeneralError } {
+    if data.len() < GPAGE_HEADER || std.bytes.load_u64_le(data,0) != GPAGE_MAGIC ||
+        std.hash.crc32c(data[0..36]) != std.bytes.load_u32_le(data,36) { fail .Corrupt }
+    let revision = std.bytes.load_u64_le(data,8)
+    let checksum = std.bytes.load_u32_le(data,16)
+    let total = std.bytes.load_u64_le(data,20)
+    let pages = std.bytes.load_u64_le(data,28)
+    if total == 0 || total > GCHECK_MAX || pages > GCHECK_MAX / GPAGE_SIZE ||
+        pages != (total + GPAGE_PAYLOAD - 1) / GPAGE_PAYLOAD ||
+        data.len() != GPAGE_HEADER + pages * GPAGE_SIZE { fail .Corrupt }
+    let payload = std.bytes.Bytes.with_capacity(total)
+    for i in 0..pages {
+        let at = GPAGE_HEADER + i * GPAGE_SIZE
+        let frame = data[at..at+GPAGE_SIZE]
+        let length = std.bytes.load_u32_le(frame,4).to_u64()
+        if std.bytes.load_u32_le(frame,0).to_u64() != i ||
+            length != std.num.min(GPAGE_PAYLOAD,total-payload.len()) ||
+            std.hash.crc32c(frame[0..GPAGE_SIZE-4]) != std.bytes.load_u32_le(frame,GPAGE_SIZE-4) { fail .Corrupt }
+        payload.push_bytes(frame[8..8+length])
+    }
+    let reader = std.bytes.Reader.new(payload.view_of())
+    let .Some(count) = reader.u32_le() else { fail .Corrupt }
+    if count > 128 { fail .Corrupt }
+    let tables: Vec<GCheckpointTable> = []
+    for _ in 0..count.to_u64() {
+        let name = g_get_text(mut reader)?
+        let .Some(width) = reader.u32_le() else { fail .Corrupt }
+        if width == 0 || width > 128 { fail .Corrupt }
+        let columns: Vec<GColumn> = []
+        for _ in 0..width.to_u64() {
+            let field = g_get_text(mut reader)?
+            let .Some(tag) = reader.u8() else { fail .Corrupt }
+            let kind: GType = match tag { 1 => .Integer, 2 => .Text, 3 => .Boolean, _ => { fail .Corrupt } }
+            let .Some(nullable) = reader.u8() else { fail .Corrupt }
+            let .Some(primary) = reader.u8() else { fail .Corrupt }
+            if nullable > 1 || primary > 1 || (nullable == 1 && primary == 1) { fail .Corrupt }
+            columns.push(GColumn {name: field,kind,nullable: nullable == 1,primary: primary == 1})
+        }
+        let .Some(n) = reader.u64_le() else { fail .Corrupt }
+        if n > 1000000 || n * width.to_u64() > reader.remaining() { fail .Corrupt }
+        let rows: Vec<Vec<GCell>> = []
+        for _ in 0..n {
+            let row: Vec<GCell> = []
+            for _ in 0..width.to_u64() { row.push(g_get_cell(mut reader)?) }
+            rows.push(move row)
+        }
+        tables.push(GCheckpointTable {name,columns,rows})
+    }
+    if reader.remaining() != 0 { fail .Corrupt }
+    GCheckpoint {revision,checksum,tables}
+}
+
+test "binary checkpoint page codec round trips signed extremes and UTF8" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY,val TEXT,flag BOOLEAN)")?
+    let _ = g_statement(mut cat,"INSERT INTO t VALUES (-9223372036854775808,'தமிழ்',TRUE),(9223372036854775807,NULL,FALSE)")?
+    let bytes = g_pack_checkpoint(cat,GHead {revision: 1,checksum: 42})?
+    let snapshot = g_unpack_checkpoint(bytes.view_of())?
+    assert snapshot.revision == 1
+    assert snapshot.checksum == 42
+    assert snapshot.tables[0].rows == cat.tables[0].rows
+}

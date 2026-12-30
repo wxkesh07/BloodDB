@@ -11,30 +11,53 @@ priv fn g_key_row(table: GTable, key: str) -> Option<Vec<GCell>> {
     if table.keys.lookup(key) is .Some(position) { return .Some(table.rows[position].clone()) }
     .None
 }
-priv fn g_changes(base: GCatalog, working: GCatalog) -> Vec<GWrite> fails { GeneralError } {
+priv struct GTouch {table: u64, key: str}
+priv fn g_add_touch(mut seen: Set<str>, mut touches: Vec<GTouch>, table: u64, key: str) fails { GeneralError } {
+    let identity = "$table:$key"
+    if seen.insert(identity) {
+        if touches.len() >= 100000 { fail .Limit }
+        touches.push(GTouch {table,key: key.clone()})
+    }
+}
+// Undo on a private copy while collecting exact touched keys. Normal commits
+// never clone the catalog. Stale commits avoid whole-table before/after diffs.
+priv fn g_restore_base(mut base: GCatalog, undo: [GUndo]) -> Vec<GTouch> fails { GeneralError } {
+    let seen: Set<str> = Set.new()
+    let touches: Vec<GTouch> = []
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        let item = undo[i]
+        if item.kind == .Create { fail .Conflict }
+        let table = base.tables[item.table]
+        let primary = false
+        for col in table.columns { if col.primary { primary = true } }
+        if !primary { fail .Conflict }
+        if item.kind == .Insert {
+            for index in item.position..table.rows.len() {
+                let .Some(key) = g_key(table.columns.view_of(),table.rows[index].view_of()) else { fail .Conflict }
+                g_add_touch(mut seen,mut touches,item.table,key)?
+            }
+        } else {
+            let .Some(key) = g_key(table.columns.view_of(),item.row.view_of()) else { fail .Conflict }
+            g_add_touch(mut seen,mut touches,item.table,key)?
+        }
+        g_undo_item(mut base,item)
+    }
+    touches
+}
+priv fn g_changes(base: GCatalog, working: GCatalog, touches: [GTouch]) -> Vec<GWrite> fails { GeneralError } {
     if base.tables.len() != working.tables.len() { fail .Conflict }
     let writes: Vec<GWrite> = []
-    for i in 0..base.tables.len() {
-        let before = base.tables[i]
-        let after = working.tables[i]
+    for touch in touches {
+        let before = base.tables[touch.table]
+        let after = working.tables[touch.table]
         if before.name != after.name || before.columns != after.columns { fail .Conflict }
-        if before.rows == after.rows { continue }
-        let pk = false
-        for column in before.columns { if column.primary { pk = true } }
-        if !pk { fail .Conflict }
-        for key in before.keys.keys_view() {
-            let expected = g_key_row(before, key)
-            let desired = g_key_row(after, key)
-            if expected != desired {
-                writes.push(GWrite {table: before.name.clone(), key: key.clone(), expected, desired})
-            }
+        let expected = g_key_row(before,touch.key)
+        let desired = g_key_row(after,touch.key)
+        if expected != desired {
+            writes.push(GWrite {table: before.name.clone(),key: touch.key.clone(),expected,desired})
         }
-        for key in after.keys.keys_view() {
-            if !before.keys.contains(key) {
-                writes.push(GWrite {table: before.name.clone(), key: key.clone(), expected: .None, desired: g_key_row(after,key)})
-            }
-        }
-        if writes.len() > 100000 { fail .Limit }
     }
     writes
 }
@@ -80,10 +103,10 @@ priv fn g_write_sql(table: GTable, write: GWrite) -> str fails { GeneralError } 
     let literal = g_literal(row[index])
     "DELETE FROM $name WHERE $keyname=$literal"
 }
-priv fn g_rebase(path: str, base: GCatalog, working: GCatalog, previous: GHead, latest: GHead) -> GRebase needs { std.sys.Fs } fails { GeneralError } {
+priv fn g_rebase(path: str, move base: GCatalog, working: GCatalog, touches: [GTouch], previous: GHead, latest: GHead) -> GRebase needs { std.sys.Fs } fails { GeneralError } {
     if latest.revision <= previous.revision || latest.revision - previous.revision > 1000 { fail .Conflict }
-    let writes = g_changes(base, working)?
-    let catalog = base.clone()
+    let writes = g_changes(base, working, touches)?
+    let catalog = move base
     let head = previous
     while head.revision < latest.revision {
         head = g_replay_segment(path, mut catalog, head)?

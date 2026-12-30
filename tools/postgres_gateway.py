@@ -8,6 +8,9 @@ or fallback database exists in this gateway.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future
+import queue
+import time
 import hmac
 import ipaddress
 import os
@@ -201,8 +204,126 @@ class Portal:
     executed: bool = False
 
 
+class GroupCommit:
+    """Optional bounded autocommit DML coordinator.
+
+    A FIFO batch is one native strict transaction. Every successful statement
+    is acknowledged only after the durable native COMMIT reply. External
+    concurrent writes force the entire successful subset to conflict rather
+    than permit stale net-write rebase. Statement errors remain independent.
+    """
+    def __init__(self, executable, database, delay_ms):
+        self.executable = executable
+        self.database = database
+        self.delay = delay_ms / 1000
+        self.pending = queue.Queue(maxsize=64)
+        self.lock = threading.Lock()
+        self.closed = False
+        self.commits = 0
+        self.statements = 0
+        self.max_group = 0
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def execute(self, sql):
+        future = Future()
+        with self.lock:
+            if self.closed:
+                raise BloodDBError("group commit coordinator is closed")
+            try:
+                self.pending.put_nowait((sql, future))
+            except queue.Full as exc:
+                raise BloodDBError("group commit queue is full; retry") from exc
+        return future.result()
+
+    def run(self):
+        carry = None
+        stop = False
+        db = None
+        try:
+            while not stop:
+                first = carry if carry is not None else self.pending.get()
+                carry = None
+                if first is None:
+                    break
+                batch = [first]
+                size = len(first[0].encode("utf8"))
+                deadline = time.monotonic() + self.delay
+                while len(batch) < 32:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        item = self.pending.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        stop = True
+                        break
+                    length = len(item[0].encode("utf8"))
+                    if size + length > 4 * 1024 * 1024:
+                        carry = item
+                        break
+                    size += length
+                    batch.append(item)
+                successful = []
+                try:
+                    # Reuse a dedicated session so each group doesn't reload
+                    # the whole database. Abandon it on transport/commit error.
+                    if db is None:
+                        db = Connection(self.executable, self.database, mode="general")
+                    db.execute("BEGIN STRICT")
+                    for sql, future in batch:
+                        try:
+                            reply = db.execute_response(sql)
+                        except BloodDBError as exc:
+                            if db.process.poll() is not None or db.process.stdin.closed:
+                                raise
+                            # Finish all futures at the batch boundary; no
+                            # client observes a result before publication.
+                            successful.append((future, exc))
+                        else:
+                            successful.append((future, reply))
+                    accepted = sum(not isinstance(reply, Exception) for _, reply in successful)
+                    if accepted:
+                        db.execute("COMMIT")
+                        self.commits += 1
+                        self.statements += accepted
+                        self.max_group = max(self.max_group, accepted)
+                    else:
+                        db.execute("ROLLBACK")
+                    for future, reply in successful:
+                        if isinstance(reply, Exception):
+                            future.set_exception(reply)
+                        else:
+                            future.set_result(reply)
+                except Exception as exc:
+                    if db is not None:
+                        try:
+                            db.abort()
+                        except Exception:
+                            pass
+                        db = None
+                    # An uncertain commit is never automatically retried.
+                    for _, future in batch:
+                        if not future.done():
+                            future.set_exception(BloodDBError(str(exc)))
+        finally:
+            if db is not None:
+                db.close()
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+        self.pending.put(None)
+        self.thread.join()
+
+
 class Session:
-    def __init__(self, conn, db):
+    def __init__(self, conn, db, group=None):
+        self.group = group
         self.conn = conn
         self.db = db
         self.status = b"I"
@@ -226,6 +347,8 @@ class Session:
         if normalized == "deallocate all" and self.status != b"E":
             self.statements.clear()
             return {"columns": [], "types": [], "rows": [], "tag": "DEALLOCATE", "affected": 0}
+        if self.group is not None and self.status == b"I" and re.match(r"^(insert|update|delete)\b", normalized):
+            return self.group.execute(sql)
         response = self.db.execute_response(sql)
         if response["tag"] == "BEGIN":
             self.status = b"T"
@@ -387,14 +510,26 @@ class Gateway(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address, executable, database, user, password, tls_context=None, max_clients=32):
+    def __init__(self, address, executable, database, user, password, tls_context=None, max_clients=32, group_commit_ms=0):
         self.executable = executable
         self.database = database
         self.user = user
         self.password = password
         self.tls_context = tls_context
         self.slots = threading.BoundedSemaphore(max_clients)
+        if not 0 <= group_commit_ms <= 25:
+            raise ValueError("group commit delay must be 0–25 ms")
+        if group_commit_ms and str(database) == ":memory:":
+            raise ValueError("group commit requires a persistent database")
+        self.group = None
         super().__init__(address, Handler)
+        if group_commit_ms:
+            self.group = GroupCommit(executable, database, group_commit_ms)
+
+    def server_close(self):
+        super().server_close()
+        if self.group is not None:
+            self.group.close()
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -449,7 +584,7 @@ class Handler(socketserver.BaseRequestHandler):
                     "TimeZone": "UTC", "application_name": parameters.get("application_name", ""),
                 }.items():
                     send(conn, b"S", cstring(name) + cstring(value))
-                session = Session(conn, db)
+                session = Session(conn, db, self.server.group)
                 session.ready()
                 session.run()
         except (EOFError, OSError, ProtocolError, UnicodeError, BloodDBError):
@@ -467,12 +602,15 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=55432)
     parser.add_argument("--user", default="blooddb")
+    parser.add_argument("--group-commit-ms",type=int,default=0,help="optional bounded autocommit DML batching (0 disables, 1–25 ms)")
     parser.add_argument("--cert")
     parser.add_argument("--key")
     args = parser.parse_args()
     password = os.environ.get("BLOODDB_PASSWORD")
     if not password or len(password) < 12:
         parser.error("set BLOODDB_PASSWORD to a strong password of at least 12 characters")
+    if not 0 <= args.group_commit_ms <= 25:
+        parser.error("--group-commit-ms must be 0–25")
     if bool(args.cert) != bool(args.key):
         parser.error("--cert and --key must be supplied together")
     tls = None
@@ -482,7 +620,7 @@ def main():
         tls.load_cert_chain(args.cert, args.key)
     if not ipaddress.ip_address(args.host).is_loopback and tls is None:
         parser.error("remote listening requires TLS")
-    with Gateway((args.host, args.port), args.executable, args.database, args.user, password, tls) as server:
+    with Gateway((args.host, args.port), args.executable, args.database, args.user, password, tls, group_commit_ms=args.group_commit_ms) as server:
         print(f"BloodDB experimental PostgreSQL gateway on {args.host}:{server.server_address[1]}", flush=True)
         server.serve_forever()
 

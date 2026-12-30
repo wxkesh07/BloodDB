@@ -73,12 +73,12 @@ The differential suite compares results to SQLite, tests competing writers and i
 
 The experimental `general` mode adds arbitrary typed tables, primary keys,
 NULL, joins, grouping, checksummed incremental redo and checkpoints, and
-optimistic snapshot transactions. A limited PostgreSQL protocol gateway
+optimistic snapshot transactions with row-level undo. Version-2 binary redo and 16 KiB checksummed checkpoint pages retain support for reading earlier general-mode files. Optional gateway group commit batches concurrent autocommit DML. A limited PostgreSQL protocol gateway
 supports real psycopg clients. The original `sql` mode and file format remain
 unchanged.
 
 See the [general SQL and gateway reference](docs/GENERAL.md) for examples,
-verification commands, and explicit compatibility and durability limits. See [actual general-engine test results](docs/GENERAL-VERIFICATION.md).
+verification commands, and explicit compatibility and durability limits. See [actual general-engine test results](docs/GENERAL-VERIFICATION.md) and [optimisation review](docs/STORAGE-OPTIMISATION.md).
 
 ## Browser playground
 

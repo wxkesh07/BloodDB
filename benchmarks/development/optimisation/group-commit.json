@@ -1,0 +1,20 @@
+[
+  {
+    "delay_ms": 0,
+    "seconds": 2.0384568849999596,
+    "verified_rows": 160,
+    "serialization_retries": 45,
+    "groups": 160,
+    "statements": 160,
+    "largest_group": 1
+  },
+  {
+    "delay_ms": 5,
+    "seconds": 1.4490873209997517,
+    "verified_rows": 161,
+    "serialization_retries": 0,
+    "groups": 27,
+    "statements": 160,
+    "largest_group": 8
+  }
+]

@@ -16,6 +16,11 @@ pub struct GColumn { name: str, kind: GType, nullable: bool, primary: bool }
 pub struct GTable { name: str, columns: Vec<GColumn>, rows: Vec<Vec<GCell>>, keys: Map<str, u64> }
 pub struct GCatalog { tables: Vec<GTable> }
 
+@derive(Copy, std.Eq)
+priv enum GUndoKind { Create, Insert, Update, Delete }
+priv struct GUndo {kind: GUndoKind, table: u64, position: u64, row: Vec<GCell>}
+const GUNDO_MAX: u64 = 1000000
+
 pub struct GReply { columns: Vec<str>, types: Vec<str>, rows: Vec<Vec<GCell>>, affected: u64, tag: str }
 pub fn g_empty_catalog() -> GCatalog { GCatalog { tables: [] } }
 priv fn g_reply(tag: str, affected: u64) -> GReply {
@@ -246,7 +251,7 @@ priv fn g_make_table(mut p: GParser) -> GTable fails { GeneralError } {
     GTable { name, columns, rows: [], keys: Map.new() }
 }
 
-priv fn g_insert(mut table: GTable, mut p: GParser) -> u64 fails { GeneralError } {
+priv fn g_insert(mut table: GTable, mut p: GParser, table_index: u64, track: bool, mut undo: Vec<GUndo>) -> u64 fails { GeneralError } {
     let order: Vec<u64> = []
     if gp_accept(mut p, "(") {
         loop {
@@ -281,6 +286,10 @@ priv fn g_insert(mut table: GTable, mut p: GParser) -> u64 fails { GeneralError 
     }
     gp_end(mut p)?
     let count = pending.len()
+    if track {
+        if undo.len() >= GUNDO_MAX { fail .Limit }
+        undo.push(GUndo {kind: .Insert, table: table_index, position: table.rows.len(), row: []})
+    }
     for row in move pending {
         if g_key(table.columns.view_of(), row.view_of()) is .Some(key) {
             table.keys.insert(key.clone(), table.rows.len())
@@ -378,7 +387,30 @@ priv fn g_matches(row: [GCell], predicates: [GPredicate]) -> bool {
     }
     true
 }
-priv fn g_update(mut table: GTable, mut p: GParser) -> u64 fails { GeneralError } {
+// A primary-key equality constrains the candidate set to at most one row,
+// but all additional predicates still need to be checked.
+priv fn g_predicate_key(table: GTable, predicates: [GPredicate]) -> Option<str> {
+    for p in predicates {
+        if p.op == .Eq && table.columns[p.index].primary && !(p.value is .Null) {
+            return .Some(g_cell_json(p.value))
+        }
+    }
+    .None
+}
+priv fn g_positions(table: GTable, predicates: [GPredicate]) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    if g_predicate_key(table,predicates) is .Some(key) {
+        if table.keys.lookup(key) is .Some(position) {
+            if g_matches(table.rows[position].view_of(),predicates) { positions.push(position) }
+        }
+        return positions
+    }
+    for i in 0..table.rows.len() {
+        if g_matches(table.rows[i].view_of(),predicates) { positions.push(i) }
+    }
+    positions
+}
+priv fn g_update(mut table: GTable, mut p: GParser, table_index: u64, track: bool, mut undo: Vec<GUndo>) -> u64 fails { GeneralError } {
     gp_expect(mut p, "set")?
     let positions: Vec<u64> = []
     let values: Vec<GCell> = []
@@ -396,32 +428,80 @@ priv fn g_update(mut table: GTable, mut p: GParser) -> u64 fails { GeneralError 
     let fields = g_fields(table)
     let predicates = g_predicates(mut p, fields.view_of())?
     gp_end(mut p)?
-    let count: u64 = 0
-    for row in mut table.rows {
-        if g_matches(row.view_of(), predicates.view_of()) {
-            for i in 0..positions.len() { row[positions[i]] = values[i].clone() }
-            count += 1
+    let matches = g_positions(table,predicates.view_of())
+    if track && matches.len() > GUNDO_MAX - undo.len() { fail .Limit }
+    for position in matches {
+        if track {
+            undo.push(GUndo {kind: .Update, table: table_index, position, row: table.rows[position].clone()})
+        }
+        for i in 0..positions.len() { table.rows[position][positions[i]] = values[i].clone() }
+    }
+    matches.len()
+}
+
+// Swap-remove preserves the row map in constant time. Reverse undo restores
+// the exact original physical row order, even for chains of deletes.
+priv fn g_remove_row(mut table: GTable, position: u64) {
+    let last = table.rows.len() - 1
+    if g_key(table.columns.view_of(),table.rows[position].view_of()) is .Some(key) { let _ = table.keys.remove(key) }
+    if position != last {
+        table.rows[position] = table.rows[last].clone()
+        if g_key(table.columns.view_of(),table.rows[position].view_of()) is .Some(key) {
+            table.keys.insert(key.clone(),position)
         }
     }
-    count
+    table.rows.truncate(last)
 }
-priv fn g_delete(mut table: GTable, mut p: GParser) -> u64 fails { GeneralError } {
+priv fn g_delete(mut table: GTable, mut p: GParser, table_index: u64, track: bool, mut undo: Vec<GUndo>) -> u64 fails { GeneralError } {
     let fields = g_fields(table)
     let predicates = g_predicates(mut p, fields.view_of())?
     gp_end(mut p)?
-    let old = std.mem.take(mut table.rows)
-    table.keys = Map.new()
-    let count: u64 = 0
-    for row in move old {
-        if g_matches(row.view_of(), predicates.view_of()) { count += 1 }
-        else {
-            if g_key(table.columns.view_of(), row.view_of()) is .Some(key) {
-                table.keys.insert(key.clone(), table.rows.len())
+    let matches = g_positions(table,predicates.view_of())
+    if track && matches.len() > GUNDO_MAX - undo.len() { fail .Limit }
+    // Descending original positions ensure swap-removal never invalidates
+    // another pending match; reversal reconstructs every original position.
+    let i = matches.len()
+    while i > 0 {
+        i -= 1
+        let position = matches[i]
+        if track {
+            undo.push(GUndo {kind: .Delete, table: table_index, position, row: table.rows[position].clone()})
+        }
+        g_remove_row(mut table,position)
+    }
+    matches.len()
+}
+
+priv fn g_undo_item(mut catalog: GCatalog, item: GUndo) {
+    if item.kind == .Create { catalog.tables.truncate(item.table); return }
+    if item.kind == .Insert {
+        while catalog.tables[item.table].rows.len() > item.position {
+            let last = catalog.tables[item.table].rows.len() - 1
+            g_remove_row(mut catalog.tables[item.table],last)
+        }
+    } else if item.kind == .Update {
+        catalog.tables[item.table].rows[item.position] = item.row.clone()
+    } else {
+        let last = catalog.tables[item.table].rows.len()
+        if item.position < last {
+            let moved = catalog.tables[item.table].rows[item.position].clone()
+            if g_key(catalog.tables[item.table].columns.view_of(),moved.view_of()) is .Some(key) {
+                catalog.tables[item.table].keys.insert(key.clone(),last)
             }
-            table.rows.push(move row)
+            catalog.tables[item.table].rows.push(move moved)
+            catalog.tables[item.table].rows[item.position] = item.row.clone()
+        } else { catalog.tables[item.table].rows.push(item.row.clone()) }
+        if g_key(catalog.tables[item.table].columns.view_of(),item.row.view_of()) is .Some(key) {
+            catalog.tables[item.table].keys.insert(key.clone(),item.position)
         }
     }
-    count
+}
+priv fn g_undo_catalog(mut catalog: GCatalog, undo: [GUndo]) {
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        g_undo_item(mut catalog,undo[i])
+    }
 }
 
 @derive(Copy, std.Eq)
@@ -652,11 +732,19 @@ priv fn g_select(cat: GCatalog, mut p: GParser) -> GReply fails { GeneralError }
 }
 
 pub fn g_statement(mut catalog: GCatalog, sql: str) -> GReply fails { GeneralError } {
+    let undo: Vec<GUndo> = []
     let parser = g_lex(sql)?
+    g_statement_tracked(mut catalog,mut parser,false,mut undo)?
+}
+priv fn g_statement_tracked(mut catalog: GCatalog, mut parser: GParser, track: bool, mut undo: Vec<GUndo>) -> GReply fails { GeneralError } {
     if gp_accept(mut parser, "create") {
         let table = g_make_table(mut parser)?
         if (try g_table_index(catalog, table.name)).is_ok() { fail .TableExists }
         if catalog.tables.len() >= 128 { fail .Limit }
+        if track {
+            if undo.len() >= GUNDO_MAX { fail .Limit }
+            undo.push(GUndo {kind: .Create, table: catalog.tables.len(), position: 0, row: []})
+        }
         catalog.tables.push(move table)
         return g_reply("CREATE TABLE", 0)
     }
@@ -664,18 +752,18 @@ pub fn g_statement(mut catalog: GCatalog, sql: str) -> GReply fails { GeneralErr
         gp_expect(mut parser, "into")?
         let name = gp_name(mut parser)?
         let index = g_table_index(catalog, name)?
-        return g_reply("INSERT", g_insert(mut catalog.tables[index], mut parser)?)
+        return g_reply("INSERT", g_insert(mut catalog.tables[index], mut parser, index, track, mut undo)?)
     }
     if gp_accept(mut parser, "update") {
         let name = gp_name(mut parser)?
         let index = g_table_index(catalog, name)?
-        return g_reply("UPDATE", g_update(mut catalog.tables[index], mut parser)?)
+        return g_reply("UPDATE", g_update(mut catalog.tables[index], mut parser, index, track, mut undo)?)
     }
     if gp_accept(mut parser, "delete") {
         gp_expect(mut parser, "from")?
         let name = gp_name(mut parser)?
         let index = g_table_index(catalog, name)?
-        return g_reply("DELETE", g_delete(mut catalog.tables[index], mut parser)?)
+        return g_reply("DELETE", g_delete(mut catalog.tables[index], mut parser, index, track, mut undo)?)
     }
     if gp_accept(mut parser, "select") { return g_select(catalog, mut parser)? }
     fail .Syntax

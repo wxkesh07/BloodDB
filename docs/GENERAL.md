@@ -50,15 +50,14 @@ conformance, exact PostgreSQL NULL ordering, or case/collation compatibility.
 
 For a path `demo.bdg`, the 24-byte manifest records the published revision and
 CRC32C. Each write transaction stages a numbered immutable redo segment
-`demo.bdg.wal.N`, containing checksummed SQL redo with the previous checksum.
+`demo.bdg.wal.N`, containing checksummed, binary length-delimited SQL redo with the previous checksum. Version 1 JSON redo remains readable.
 The engine takes an exclusive filesystem lock, durably stages the segment
 (file and directory synchronization), and atomically publishes a durable
 manifest. Unreferenced tail segments are ignored and may be replaced. Readers
 take a shared lock to refresh. A commit with ambiguous durability is reported
 as uncertain: reopen and inspect the database before retrying.
 
-CHECKPOINT writes a checksummed typed snapshot `demo.bdg.checkpoint` under the
-same lock. On reopen the engine validates the checkpoint and its anchor
+CHECKPOINT writes a version-2 typed binary snapshot in fixed 16 KiB pages with page sequence numbers and CRC32C, plus a checksummed header, under the same lock. Version 1 JSON checkpoints remain readable. On reopen the engine validates the checkpoint and its anchor
 segment, rebuilds primary-key indexes, and replays later committed segments.
 Without a checkpoint it replays from the start. Corrupt required segments,
 manifest or checkpoint cause the engine to fail closed. Earlier retained
@@ -69,16 +68,14 @@ Keep the manifest, checkpoint and every retained segment together. Stop all
 writers before copying them for an offline backup. Use only local filesystems
 with the required locking, atomic rename, and durable sync semantics.
 Do not delete individual files or copy an active database. The legacy `sql`
-format is incompatible; keep separate paths. No online backup, compaction,
-WAL pruning, replication, page cache or disk-resident page allocator exists yet.
-Memory use scales with live rows and concurrent session snapshots.
+format is incompatible; keep separate paths. The new general engine reads older general-mode databases, but older binaries cannot read newly written version-2 segments or checkpoints. Back up the complete closed database before upgrading. No online backup, compaction, WAL pruning, replication, disk-resident page allocator or bounded buffer pool exists yet. Binary pages are a checkpoint format, not a disk-resident table engine. Memory use still scales with live rows and concurrent session catalogs.
 Implemented limits include 1M rows per table, 1M revisions, 4 MiB input line,
 8 MiB pending redo SQL per transaction, 64 MiB redo frame, 256 MiB checkpoint,
-and 100k result rows. These are limits, not capacity guarantees.
+100k result rows and 1M undo records per explicit transaction. These are limits, not capacity guarantees.
 
 ## Concurrent transactions
 
-Explicit transactions retain a catalog snapshot and private changes.
+Explicit transactions freeze the session revision and retain before-images for modified rows, append boundaries for inserts, and schema-creation undo records. BEGIN does not clone the catalog. Primary-key equality UPDATE and DELETE use the existing index, with all other predicates still validated. DELETE uses swap removal, and rollback restores original row order and index entries.
 At commit, if another writer has published a revision, BloodDB compares
 changed primary-key rows against each intervening committed revision.
 Disjoint writes to existing keyed tables are rebased and committed; overlapping
@@ -91,9 +88,7 @@ Read-only statements outside a transaction refresh to the latest committed revis
 This is optimistic snapshot isolation, **not serializable isolation**. Write
 skew is possible, and the rebase is limited to 1,000 intervening revisions
 and 100k changed rows. No row-version garbage collection or distributed MVCC.
-The implementation uses whole-catalog snapshots and row diffs, not a page-based
-multi-version storage engine. A transaction with no net row changes can be
-treated as read-only during rebase.
+Normal commits and rollback use only touched-row undo. Stale explicit transactions still reconstruct a private base catalog copy and replay intervening revisions; the rebase now checks only touched keys, not a whole-catalog row diff. Stale schema or keyless mutations are conservatively rejected. This is not yet page-based multi-version storage. A keyed transaction with no net row changes can be treated as read-only during rebase. `BEGIN STRICT` rejects any intervening published write revision at commit, even if disjoint.
 
 ## Experimental PostgreSQL driver gateway
 
@@ -121,6 +116,18 @@ For TLS, supply `--cert` and `--key` and configure the client with
 `sslmode=verify-full` and the trusted CA/certificate. Remote listening
 requires TLS; unencrypted authentication is permitted on loopback only.
 Never expose this experimental gateway to the public internet.
+
+Optional `--group-commit-ms 5` batches eligible autocommit INSERT, UPDATE
+and DELETE requests from different clients in one native strict transaction.
+The FIFO coordinator waits at most the configured collection interval
+(1–25 ms, zero disables), bounds groups at 32 requests, and acknowledges
+successful statements only after the durable COMMIT reply. A statement-level
+constraint failure does not poison other valid statements in the group.
+An external concurrent commit causes the group to conflict rather than rebase;
+the client must decide whether to retry. Ambiguous commit outcomes are never
+retried automatically. Explicit user transactions retain their separate
+native sessions and are not batched. This is a gateway-level experimental
+coordinator, not native cross-process group commit for arbitrary transactions.
 Simple queries, limited prepared queries, typed positional parameters,
 binary/text row responses and transaction status are supported.
 The reported server-version prefix is a protocol compatibility hint, not
@@ -137,8 +144,10 @@ blood check
 blood lint
 blood test --release
 python tests/general_cli.py build/blooddb --rows 100000
+python tests/storage_v2.py build/blooddb
 python -m pip install 'psycopg[binary]==3.3.11'
 python tests/postgres_gateway.py build/blooddb
+python tests/group_commit.py build/blooddb
 ```
 
 The integration suite uses SQLite only as an independent oracle. All data files

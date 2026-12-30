@@ -1,0 +1,16 @@
+{
+  "before": {
+    "before_begin_kib": 26908,
+    "after_begin_kib": 36640,
+    "after_100_updates_kib": 36648,
+    "after_rollback_kib": 36648,
+    "begin_rss_delta_kib": 9732
+  },
+  "after": {
+    "before_begin_kib": 26464,
+    "after_begin_kib": 26464,
+    "after_100_updates_kib": 26476,
+    "after_rollback_kib": 26480,
+    "begin_rss_delta_kib": 0
+  }
+}
