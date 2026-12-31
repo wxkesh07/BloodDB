@@ -1,0 +1,10 @@
+{
+  "rows_exact": 1000000,
+  "load_seconds": 3.1726560730003257,
+  "checkpoint_seconds": 0.28321242199990593,
+  "reopen_count_seconds": 1.5580474339999455,
+  "full_verification_seconds": 2.72844651000014,
+  "checkpoint_bytes": 27033640,
+  "committed_batches": 10,
+  "one_million_row_cap_rejected": true
+}

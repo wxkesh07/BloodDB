@@ -14,17 +14,20 @@ pub struct Database {
     priv revision: u64,
     priv checksum: u32,
     priv checkpoint: Option<Checkpoint>,
+    priv backup: Option<Table>,
 }
 
 pub fn open_database(path: str) -> Database needs { std.sys.Fs } fails { StorageError } {
     if path.is_empty() { fail .Io }
     let snapshot = load_snapshot(path)?
-    Database { path: path.clone(), table: snapshot.table, created: snapshot.info.created, revision: snapshot.info.revision, checksum: snapshot.info.checksum, checkpoint: .None }
+    Database { path: path.clone(), table: snapshot.table, created: snapshot.info.created, revision: snapshot.info.revision, checksum: snapshot.info.checksum, checkpoint: .None, backup: .None }
 }
 
 pub fn db_has_table(db: Database) -> bool { db.created }
 
 pub fn db_count(db: Database) -> u64 { row_count(db.table) }
+
+pub fn db_row_at(db: Database, position: u64) -> Option<Row> { row_at(db.table, position) }
 
 pub fn db_lookup(db: Database, id: u64) -> Option<Row> { lookup(db.table, id) }
 
@@ -40,7 +43,12 @@ pub fn db_begin(mut db: Database) -> bool {
 
 pub fn db_rollback(mut db: Database) -> bool {
     let .Some(checkpoint) = db.checkpoint else { return false }
-    truncate_table(mut db.table, checkpoint.count)
+    let backup = std.mem.replace(mut db.backup, .None)
+    if move backup is .Some(table) {
+        db.table = move table
+    } else {
+        truncate_table(mut db.table, checkpoint.count)
+    }
     db.created = checkpoint.created
     db.checkpoint = .None
     true
@@ -48,7 +56,7 @@ pub fn db_rollback(mut db: Database) -> bool {
 
 pub fn db_commit(mut db: Database) -> bool needs { std.sys.Fs } fails { StorageError } {
     let .Some(checkpoint) = db.checkpoint else { return false }
-    if checkpoint.count == db_count(db) && checkpoint.created == db.created {
+    if db.backup.is_none() && checkpoint.count == db_count(db) && checkpoint.created == db.created {
         db.checkpoint = .None
         return true
     }
@@ -57,6 +65,7 @@ pub fn db_commit(mut db: Database) -> bool needs { std.sys.Fs } fails { StorageE
     db.revision = published.revision
     db.checksum = published.checksum
     db.checkpoint = .None
+    db.backup = .None
     if !published.durable { fail .CommitUncertain }
     true
 }
@@ -93,6 +102,35 @@ pub fn db_insert_many(mut db: Database, rows: [Row]) -> bool needs { std.sys.Fs 
             return false
         }
     }
+    if auto { return finish_autocommit(mut db)? }
+    true
+}
+
+/// Preserve the committed prefix before the first non-append mutation.
+priv fn prepare_mutation(mut db: Database) {
+    if db.backup.is_some() { return }
+    let .Some(checkpoint) = db.checkpoint else { assert false; return }
+    db.backup = .Some(copy_table_prefix(db.table, checkpoint.count))
+}
+
+/// Update non-key values of one row, transactionally.
+pub fn db_update(mut db: Database, id: u64, amount: Option<u64>, category: Option<u64>) -> bool needs { std.sys.Fs } fails { StorageError } {
+    if !db.created || db_lookup(db, id).is_none() { return false }
+    let auto = db.checkpoint.is_none()
+    if auto { assert db_begin(mut db) }
+    prepare_mutation(mut db)
+    assert update_row(mut db.table, id, amount, category)
+    if auto { return finish_autocommit(mut db)? }
+    true
+}
+
+/// Delete one row, transactionally.
+pub fn db_delete(mut db: Database, id: u64) -> bool needs { std.sys.Fs } fails { StorageError } {
+    if !db.created || db_lookup(db, id).is_none() { return false }
+    let auto = db.checkpoint.is_none()
+    if auto { assert db_begin(mut db) }
+    prepare_mutation(mut db)
+    assert delete_row(mut db.table, id)
     if auto { return finish_autocommit(mut db)? }
     true
 }

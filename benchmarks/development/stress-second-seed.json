@@ -1,0 +1,41 @@
+{
+  "seed": 2718,
+  "memory": {
+    "statements": 5000,
+    "transactions": 100,
+    "rollbacks": 25,
+    "duplicate_rejections": 303
+  },
+  "persistent": {
+    "statements": 5000,
+    "transactions": 100,
+    "rollbacks": 20,
+    "duplicate_rejections": 349
+  },
+  "writer_races": {
+    "writers": 40,
+    "races": 10,
+    "committed": 10,
+    "conflicts": 30
+  },
+  "stale_destructive_writer": {
+    "conflict_rejected": true,
+    "rollback_restored_session": true
+  },
+  "process_crash_recovery": {
+    "process_crashes": 12,
+    "acknowledged_commits": 6
+  },
+  "in_flight_commit_recovery": {
+    "interrupted_commit_attempts": 12,
+    "old_snapshot": 12,
+    "new_snapshot": 0
+  },
+  "csv_migration": {
+    "exported_rows": 2,
+    "atomic_failed_imports": 2,
+    "sqlite_imported_rows": 2
+  },
+  "seconds": 4.522,
+  "status": "passed"
+}

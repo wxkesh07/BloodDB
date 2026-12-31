@@ -39,6 +39,17 @@ jobs:
           blood build --release -o build/blooddb
           python3 tests/sql_cli.py build/blooddb
           python3 tests/memory_pressure.py build/blooddb
+          python3 tests/stress.py build/blooddb --transactions 50 --operations 20 --writers 4 --races 5 --crashes 8
+          python3 tests/bulk_stress.py build/blooddb --rows 100000 --lookups 1000
+          python3 tests/general_cli.py build/blooddb --rows 100000
+          python3 tests/storage_v2.py build/blooddb
+
+      - name: PostgreSQL driver integration
+        run: |
+          python3 -m venv "$RUNNER_TEMP/blooddb-gateway"
+          "$RUNNER_TEMP/blooddb-gateway/bin/python" -m pip install 'psycopg[binary]==3.3.11'
+          "$RUNNER_TEMP/blooddb-gateway/bin/python" tests/postgres_gateway.py build/blooddb
+          "$RUNNER_TEMP/blooddb-gateway/bin/python" tests/group_commit.py build/blooddb
 
       - name: WebAssembly verification
         run: |

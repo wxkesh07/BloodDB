@@ -1,0 +1,58 @@
+[
+  {
+    "clients": 8,
+    "ops_per_client": 20,
+    "acks": 160,
+    "seconds_including_connect": 1.0768350839998675,
+    "throughput_including_connect": 148.58356899524986,
+    "p50_ms": 44.47815,
+    "p95_ms": 56.880075,
+    "p99_ms": 92.142484,
+    "max_ms": 92.268451,
+    "groups": 60,
+    "largest_group": 8,
+    "exact_reopened_rows": 160
+  },
+  {
+    "clients": 16,
+    "ops_per_client": 20,
+    "acks": 320,
+    "seconds_including_connect": 1.197969536999608,
+    "throughput_including_connect": 267.1186454385649,
+    "p50_ms": 47.218653,
+    "p95_ms": 62.700084,
+    "p99_ms": 100.714536,
+    "max_ms": 107.466937,
+    "groups": 66,
+    "largest_group": 16,
+    "exact_reopened_rows": 320
+  },
+  {
+    "clients": 32,
+    "ops_per_client": 20,
+    "acks": 640,
+    "seconds_including_connect": 3.78262013199992,
+    "throughput_including_connect": 169.1948907546325,
+    "p50_ms": 106.955705,
+    "p95_ms": 195.918641,
+    "p99_ms": 300.724364,
+    "max_ms": 326.330543,
+    "groups": 42,
+    "largest_group": 32,
+    "exact_reopened_rows": 640
+  },
+  {
+    "clients": 64,
+    "ops_per_client": 20,
+    "acks": 1280,
+    "seconds_including_connect": 5.317712806000145,
+    "throughput_including_connect": 240.7049885348707,
+    "p50_ms": 169.62548900000002,
+    "p95_ms": 318.399465,
+    "p99_ms": 417.240002,
+    "max_ms": 471.245322,
+    "groups": 45,
+    "largest_group": 32,
+    "exact_reopened_rows": 1280
+  }
+]

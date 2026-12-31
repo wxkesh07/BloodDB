@@ -1,0 +1,957 @@
+// General relational engine. The original fixed-schema engine remains a separate mode.
+namespace blooddb
+
+@derive(Copy, std.Eq)
+pub enum GeneralError { Syntax, TableMissing, TableExists, ColumnMissing, Constraint, TypeMismatch, Limit, Overflow, Conflict, Transaction, Io, Corrupt, Uncertain }
+
+@derive(Copy, std.Eq, std.Json)
+pub enum GType { Integer, Text, Boolean }
+
+@derive(std.Eq, std.Json)
+pub enum GCell { Null, Integer(i64), Text(str), Boolean(bool) }
+
+@derive(std.Eq, std.Json)
+pub struct GColumn { name: str, kind: GType, nullable: bool, primary: bool }
+
+pub struct GTable { name: str, columns: Vec<GColumn>, rows: Vec<Vec<GCell>>, keys: Map<str, u64> }
+pub struct GCatalog { tables: Vec<GTable> }
+
+@derive(Copy, std.Eq)
+priv enum GUndoKind { Create, Insert, Update, Delete }
+priv struct GUndo {kind: GUndoKind, table: u64, position: u64, row: Vec<GCell>}
+const GUNDO_MAX: u64 = 1000000
+// In-memory table ceiling; checkpoint byte and transaction limits are independent.
+const GROWS_MAX: u64 = 10000000
+
+pub struct GReply { columns: Vec<str>, types: Vec<str>, rows: Vec<Vec<GCell>>, affected: u64, tag: str }
+pub fn g_empty_catalog() -> GCatalog { GCatalog { tables: [] } }
+priv fn g_reply(tag: str, affected: u64) -> GReply {
+    GReply { columns: [], types: [], rows: [], affected, tag: tag.clone() }
+}
+
+priv fn g_error(error: GeneralError) -> str {
+    match error {
+        .Syntax => "unsupported or invalid SQL syntax",
+        .TableMissing => "table does not exist",
+        .TableExists => "table already exists",
+        .ColumnMissing => "unknown or ambiguous column",
+        .Constraint => "constraint violation",
+        .TypeMismatch => "incompatible data type",
+        .Limit => "resource or result limit exceeded",
+        .Overflow => "integer overflow",
+        .Conflict => "serialization conflict; rollback and retry",
+        .Transaction => "invalid transaction state",
+        .Io => "database I/O failed",
+        .Corrupt => "database journal is corrupt",
+        .Uncertain => "commit status uncertain; reopen database",
+    }
+}
+
+priv fn g_type_name(kind: GType) -> str {
+    match kind { .Integer => "integer", .Text => "text", .Boolean => "boolean" }
+}
+priv fn g_cell_json(cell: GCell) -> str {
+    match cell {
+        .Null => "null",
+        .Integer(value) => "$value",
+        .Text(value) => std.json.encode(value),
+        .Boolean(value) => if value { "true" } else { "false" },
+    }
+}
+pub fn g_encode(reply: GReply) -> str {
+    let output = std.bytes.Bytes.new()
+    output.push_str("{\"ok\":true,\"columns\":")
+    output.push_str(std.json.encode(reply.columns))
+    output.push_str(",\"types\":")
+    output.push_str(std.json.encode(reply.types))
+    output.push_str(",\"rows\":[")
+    for i in 0..reply.rows.len() {
+        if i != 0 { output.push_byte(',') }
+        output.push_byte('[')
+        let row = reply.rows[i]
+        for j in 0..row.len() {
+            if j != 0 { output.push_byte(',') }
+            output.push_str(g_cell_json(row[j]))
+        }
+        output.push_byte(']')
+    }
+    output.push_str("],\"affected\":")
+    output.push_u64(reply.affected)
+    output.push_str(",\"tag\":")
+    output.push_str(std.json.encode(reply.tag))
+    output.push_str(",\"error\":\"\"}")
+    output.to_str() ?? ""
+}
+pub fn g_encode_error(error: GeneralError) -> str {
+    let message = std.json.encode(g_error(error))
+    "{\"ok\":false,\"columns\":[],\"types\":[],\"rows\":[],\"affected\":0,\"tag\":\"\",\"error\":$message}"
+}
+
+@derive(Copy, std.Eq)
+priv enum GTokenKind { Word, String, Number, Symbol }
+priv struct GToken { kind: GTokenKind, text: str }
+priv struct GParser { tokens: Vec<GToken>, at: u64 }
+
+priv fn g_lex(sql: str) -> GParser fails { GeneralError } {
+    if sql.len() > 4 * 1024 * 1024 { fail .Limit }
+    let tokens: Vec<GToken> = []
+    let p: u64 = 0
+    let bytes: [u8] = sql
+    while p < bytes.len() {
+        let c = bytes[p]
+        if std.text.is_ascii_space(c) { p += 1; continue }
+        if c == 39 {
+            p += 1
+            let value = std.bytes.Bytes.new()
+            let closed = false
+            while p < bytes.len() {
+                if bytes[p] == 39 {
+                    p += 1
+                    if p < bytes.len() && bytes[p] == 39 { value.push_byte(39); p += 1; continue }
+                    closed = true
+                    break
+                }
+                value.push_byte(bytes[p])
+                p += 1
+            }
+            if !closed { fail .Syntax }
+            let text = value.to_str() catch { _ => { fail .Syntax } }
+            tokens.push(GToken { kind: .String, text })
+        } else if std.text.is_ascii_digit(c) || (c == '-' && p + 1 < bytes.len() && std.text.is_ascii_digit(bytes[p + 1])) {
+            let start = p
+            p += 1
+            while p < bytes.len() && std.text.is_ascii_digit(bytes[p]) { p += 1 }
+            tokens.push(GToken { kind: .Number, text: sql[start..p].clone() })
+        } else if std.text.is_ascii_alnum(c) || c == '_' {
+            let start = p
+            p += 1
+            while p < bytes.len() && (std.text.is_ascii_alnum(bytes[p]) || bytes[p] == '_') { p += 1 }
+            let lower = std.bytes.Bytes.with_capacity(p - start)
+            for i in start..p {
+                let b = bytes[i]
+                lower.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+            }
+            let text = lower.to_str() catch { _ => { fail .Syntax } }
+            tokens.push(GToken { kind: .Word, text })
+        } else {
+            let start = p
+            p += 1
+            if (c == '<' || c == '>' || c == '!') && p < bytes.len() && (bytes[p] == '=' || (c == '<' && bytes[p] == '>')) { p += 1 }
+            if !sql.is_char_boundary(p) { fail .Syntax }
+            tokens.push(GToken { kind: .Symbol, text: sql[start..p].clone() })
+        }
+        if tokens.len() > 500000 { fail .Limit }
+    }
+    GParser { tokens, at: 0 }
+}
+priv fn gp_accept(mut p: GParser, text: str) -> bool {
+    if p.at >= p.tokens.len() { return false }
+    let token = p.tokens[p.at]
+    if (token.kind != .Word && token.kind != .Symbol) || token.text != text { return false }
+    p.at += 1
+    true
+}
+priv fn gp_expect(mut p: GParser, text: str) fails { GeneralError } {
+    if !gp_accept(mut p, text) { fail .Syntax }
+}
+priv fn gp_name(mut p: GParser) -> str fails { GeneralError } {
+    if p.at >= p.tokens.len() || p.tokens[p.at].kind != .Word { fail .Syntax }
+    let text = p.tokens[p.at].text.clone()
+    p.at += 1
+    text
+}
+priv fn gp_ref(mut p: GParser) -> str fails { GeneralError } {
+    let name = gp_name(mut p)?
+    if gp_accept(mut p, ".") {
+        let field = gp_name(mut p)?
+        name.push(".")
+        name.push(field)
+    }
+    name
+}
+priv fn gp_number(mut p: GParser) -> u64 fails { GeneralError } {
+    if p.at >= p.tokens.len() || p.tokens[p.at].kind != .Number { fail .Syntax }
+    let number = std.num.parse_u64(p.tokens[p.at].text) catch { _ => { fail .Syntax } }
+    p.at += 1
+    number
+}
+priv fn gp_cell(mut p: GParser) -> GCell fails { GeneralError } {
+    if gp_accept(mut p, "null") { return .Null }
+    if gp_accept(mut p, "true") { return .Boolean(true) }
+    if gp_accept(mut p, "false") { return .Boolean(false) }
+    if p.at >= p.tokens.len() { fail .Syntax }
+    let token = p.tokens[p.at]
+    let cell: GCell = match token.kind {
+        .String => .Text(token.text.clone()),
+        .Number => .Integer(std.num.parse_i64(token.text) catch { _ => { fail .Overflow } }),
+        _ => { fail .Syntax },
+    }
+    p.at += 1
+    cell
+}
+priv fn gp_end(mut p: GParser) fails { GeneralError } {
+    let _ = gp_accept(mut p, ";")
+    if p.at != p.tokens.len() { fail .Syntax }
+}
+priv fn g_table_index(cat: GCatalog, name: str) -> u64 fails { GeneralError } {
+    for i in 0..cat.tables.len() { if cat.tables[i].name == name { return i } }
+    fail .TableMissing
+}
+priv fn g_column_index(columns: [GColumn], name: str) -> u64 fails { GeneralError } {
+    for i in 0..columns.len() { if columns[i].name == name { return i } }
+    fail .ColumnMissing
+}
+priv fn g_validate_cell(column: GColumn, cell: GCell) fails { GeneralError } {
+    if cell is .Null {
+        if !column.nullable || column.primary { fail .Constraint }
+        return
+    }
+    let valid = match (column.kind, cell) {
+        (.Integer, .Integer(_)) | (.Text, .Text(_)) | (.Boolean, .Boolean(_)) => true,
+        _ => false,
+    }
+    if !valid { fail .TypeMismatch }
+}
+priv fn g_key(columns: [GColumn], row: [GCell]) -> Option<str> {
+    for i in 0..columns.len() {
+        if columns[i].primary { return .Some(g_cell_json(row[i])) }
+    }
+    .None
+}
+priv fn g_make_table(mut p: GParser) -> GTable fails { GeneralError } {
+    gp_expect(mut p, "table")?
+    let name = gp_name(mut p)?
+    gp_expect(mut p, "(")?
+    let columns: Vec<GColumn> = []
+    let primary = false
+    loop {
+        let field = gp_name(mut p)?
+        if (try g_column_index(columns.view_of(), field)).is_ok() { fail .Constraint }
+        let kind: GType = if gp_accept(mut p, "int") || gp_accept(mut p, "integer") || gp_accept(mut p, "bigint") {
+            .Integer
+        } else if gp_accept(mut p, "text") || gp_accept(mut p, "varchar") {
+            .Text
+        } else if gp_accept(mut p, "boolean") || gp_accept(mut p, "bool") { .Boolean } else { fail .Syntax }
+        let nullable = true
+        let key = false
+        loop {
+            if gp_accept(mut p, "not") { gp_expect(mut p, "null")?; nullable = false }
+            else if gp_accept(mut p, "primary") {
+                gp_expect(mut p, "key")?
+                if primary { fail .Constraint }
+                primary = true
+                key = true
+                nullable = false
+            } else { break }
+        }
+        columns.push(GColumn { name: field, kind, nullable, primary: key })
+        if columns.len() > 128 { fail .Limit }
+        if !gp_accept(mut p, ",") { break }
+    }
+    gp_expect(mut p, ")")?
+    gp_end(mut p)?
+    GTable { name, columns, rows: [], keys: Map.new() }
+}
+
+priv fn g_insert(mut table: GTable, mut p: GParser, table_index: u64, track: bool, mut undo: Vec<GUndo>) -> u64 fails { GeneralError } {
+    let order: Vec<u64> = []
+    if gp_accept(mut p, "(") {
+        loop {
+            let name = gp_name(mut p)?
+            let index = g_column_index(table.columns.view_of(), name)?
+            if order.contains(index) { fail .Constraint }
+            order.push(index)
+            if !gp_accept(mut p, ",") { break }
+        }
+        gp_expect(mut p, ")")?
+    } else { for i in 0..table.columns.len() { order.push(i) } }
+    gp_expect(mut p, "values")?
+    let pending: Vec<Vec<GCell>> = []
+    let keys: Set<str> = Set.new()
+    loop {
+        gp_expect(mut p, "(")?
+        let row: Vec<GCell> = []
+        for _ in 0..table.columns.len() { row.push(.Null) }
+        for j in 0..order.len() {
+            if j > 0 { gp_expect(mut p, ",")? }
+            row[order[j]] = gp_cell(mut p)?
+        }
+        gp_expect(mut p, ")")?
+        for i in 0..row.len() { g_validate_cell(table.columns[i], row[i])? }
+        if g_key(table.columns.view_of(), row.view_of()) is .Some(key) {
+            if table.keys.contains(key) || keys.contains(key) { fail .Constraint }
+            let _ = keys.insert(key.clone())
+        }
+        pending.push(move row)
+        if table.rows.len() + pending.len() > GROWS_MAX { fail .Limit }
+        if !gp_accept(mut p, ",") { break }
+    }
+    gp_end(mut p)?
+    let count = pending.len()
+    if track {
+        if undo.len() >= GUNDO_MAX { fail .Limit }
+        undo.push(GUndo {kind: .Insert, table: table_index, position: table.rows.len(), row: []})
+    }
+    for row in move pending {
+        if g_key(table.columns.view_of(), row.view_of()) is .Some(key) {
+            table.keys.insert(key.clone(), table.rows.len())
+        }
+        table.rows.push(move row)
+    }
+    count
+}
+
+@derive(Copy, std.Eq)
+priv enum GCompare { Eq, Ne, Lt, Le, Gt, Ge, IsNull, IsNotNull }
+
+priv struct GField { table: str, name: str, kind: GType }
+priv struct GPredicate { index: u64, op: GCompare, value: GCell }
+
+priv fn g_fields(table: GTable) -> Vec<GField> {
+    let fields: Vec<GField> = []
+    for col in table.columns {
+        fields.push(GField { table: table.name.clone(), name: col.name.clone(), kind: col.kind })
+    }
+    fields
+}
+priv fn g_resolve(fields: [GField], name: str) -> u64 fails { GeneralError } {
+    let found: Option<u64> = .None
+    for i in 0..fields.len() {
+        let field = fields[i]
+        let qualified = "${field.table}.${field.name}"
+        if name == field.name || name == qualified {
+            if found.is_some() { fail .ColumnMissing }
+            found = .Some(i)
+        }
+    }
+    let .Some(index) = found else { fail .ColumnMissing }
+    index
+}
+priv fn g_predicates(mut p: GParser, fields: [GField]) -> Vec<GPredicate> fails { GeneralError } {
+    let predicates: Vec<GPredicate> = []
+    if !gp_accept(mut p, "where") { return predicates }
+    loop {
+        let name = gp_ref(mut p)?
+        let index = g_resolve(fields, name)?
+        let op: GCompare = if gp_accept(mut p, "=") { .Eq }
+        else if gp_accept(mut p, "<>") || gp_accept(mut p, "!=") { .Ne }
+        else if gp_accept(mut p, "<=") { .Le }
+        else if gp_accept(mut p, ">=") { .Ge }
+        else if gp_accept(mut p, "<") { .Lt }
+        else if gp_accept(mut p, ">") { .Gt }
+        else if gp_accept(mut p, "is") {
+            let negative = gp_accept(mut p, "not")
+            gp_expect(mut p, "null")?
+            if negative { .IsNotNull } else { .IsNull }
+        } else { fail .Syntax }
+        let value: GCell = if op == .IsNull || op == .IsNotNull { .Null } else { gp_cell(mut p)? }
+        let column = GColumn { name: "", kind: fields[index].kind, nullable: true, primary: false }
+        g_validate_cell(column, value)?
+        predicates.push(GPredicate { index, op, value })
+        if !gp_accept(mut p, "and") { break }
+    }
+    predicates
+}
+priv fn g_order(a: GCell, b: GCell) -> std.Ordering {
+    match (a, b) {
+        (.Null, .Null) => .Equal,
+        (.Null, _) => .Greater,
+        (_, .Null) => .Less,
+        (.Integer(x), .Integer(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => x.cmp(y),
+        (.Boolean(x), .Boolean(y)) => if x == y { .Equal } else if x { .Greater } else { .Less },
+        _ => .Equal,
+    }
+}
+priv fn g_predicate_matches(cell: GCell, predicate: GPredicate) -> bool {
+    if predicate.op == .IsNull { return cell is .Null }
+    if predicate.op == .IsNotNull { return !(cell is .Null) }
+    if cell is .Null || predicate.value is .Null { return false }
+    let order = g_order(cell, predicate.value)
+    match predicate.op {
+        .Eq => order == .Equal,
+        .Ne => order != .Equal,
+        .Lt => order == .Less,
+        .Le => order != .Greater,
+        .Gt => order == .Greater,
+        .Ge => order != .Less,
+        _ => false,
+    }
+}
+priv fn g_matches(row: [GCell], predicates: [GPredicate]) -> bool {
+    for predicate in predicates {
+        if !g_predicate_matches(row[predicate.index],predicate) { return false }
+    }
+    true
+}
+priv fn g_join_matches(left: [GCell], right: [GCell], predicates: [GPredicate]) -> bool {
+    for predicate in predicates {
+        if predicate.index < left.len() {
+            if !g_predicate_matches(left[predicate.index],predicate) { return false }
+        } else {
+            if !g_predicate_matches(right[predicate.index-left.len()],predicate) { return false }
+        }
+    }
+    true
+}
+// A primary-key equality constrains the candidate set to at most one row,
+// but all additional predicates still need to be checked.
+priv fn g_predicate_key(table: GTable, predicates: [GPredicate]) -> Option<str> {
+    for p in predicates {
+        if p.op == .Eq && table.columns[p.index].primary && !(p.value is .Null) {
+            return .Some(g_cell_json(p.value))
+        }
+    }
+    .None
+}
+priv fn g_positions(table: GTable, predicates: [GPredicate]) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    if g_predicate_key(table,predicates) is .Some(key) {
+        if table.keys.lookup(key) is .Some(position) {
+            if g_matches(table.rows[position].view_of(),predicates) { positions.push(position) }
+        }
+        return positions
+    }
+    for i in 0..table.rows.len() {
+        if g_matches(table.rows[i].view_of(),predicates) { positions.push(i) }
+    }
+    positions
+}
+priv fn g_update(mut table: GTable, mut p: GParser, table_index: u64, track: bool, mut undo: Vec<GUndo>) -> u64 fails { GeneralError } {
+    gp_expect(mut p, "set")?
+    let positions: Vec<u64> = []
+    let values: Vec<GCell> = []
+    loop {
+        let name = gp_name(mut p)?
+        let index = g_column_index(table.columns.view_of(), name)?
+        if table.columns[index].primary || positions.contains(index) { fail .Constraint }
+        gp_expect(mut p, "=")?
+        let value = gp_cell(mut p)?
+        g_validate_cell(table.columns[index], value)?
+        positions.push(index)
+        values.push(move value)
+        if !gp_accept(mut p, ",") { break }
+    }
+    let fields = g_fields(table)
+    let predicates = g_predicates(mut p, fields.view_of())?
+    gp_end(mut p)?
+    let matches = g_positions(table,predicates.view_of())
+    if track && matches.len() > GUNDO_MAX - undo.len() { fail .Limit }
+    for position in matches {
+        if track {
+            undo.push(GUndo {kind: .Update, table: table_index, position, row: table.rows[position].clone()})
+        }
+        for i in 0..positions.len() { table.rows[position][positions[i]] = values[i].clone() }
+    }
+    matches.len()
+}
+
+// Swap-remove preserves the row map in constant time. Reverse undo restores
+// the exact original physical row order, even for chains of deletes.
+priv fn g_remove_row(mut table: GTable, position: u64) {
+    let last = table.rows.len() - 1
+    if g_key(table.columns.view_of(),table.rows[position].view_of()) is .Some(key) { let _ = table.keys.remove(key) }
+    if position != last {
+        table.rows[position] = table.rows[last].clone()
+        if g_key(table.columns.view_of(),table.rows[position].view_of()) is .Some(key) {
+            table.keys.insert(key.clone(),position)
+        }
+    }
+    table.rows.truncate(last)
+}
+priv fn g_delete(mut table: GTable, mut p: GParser, table_index: u64, track: bool, mut undo: Vec<GUndo>) -> u64 fails { GeneralError } {
+    let fields = g_fields(table)
+    let predicates = g_predicates(mut p, fields.view_of())?
+    gp_end(mut p)?
+    let matches = g_positions(table,predicates.view_of())
+    if track && matches.len() > GUNDO_MAX - undo.len() { fail .Limit }
+    // Descending original positions ensure swap-removal never invalidates
+    // another pending match; reversal reconstructs every original position.
+    let i = matches.len()
+    while i > 0 {
+        i -= 1
+        let position = matches[i]
+        if track {
+            undo.push(GUndo {kind: .Delete, table: table_index, position, row: table.rows[position].clone()})
+        }
+        g_remove_row(mut table,position)
+    }
+    matches.len()
+}
+
+priv fn g_undo_item(mut catalog: GCatalog, item: GUndo) {
+    if item.kind == .Create { catalog.tables.truncate(item.table); return }
+    if item.kind == .Insert {
+        while catalog.tables[item.table].rows.len() > item.position {
+            let last = catalog.tables[item.table].rows.len() - 1
+            g_remove_row(mut catalog.tables[item.table],last)
+        }
+    } else if item.kind == .Update {
+        catalog.tables[item.table].rows[item.position] = item.row.clone()
+    } else {
+        let last = catalog.tables[item.table].rows.len()
+        if item.position < last {
+            let moved = catalog.tables[item.table].rows[item.position].clone()
+            if g_key(catalog.tables[item.table].columns.view_of(),moved.view_of()) is .Some(key) {
+                catalog.tables[item.table].keys.insert(key.clone(),last)
+            }
+            catalog.tables[item.table].rows.push(move moved)
+            catalog.tables[item.table].rows[item.position] = item.row.clone()
+        } else { catalog.tables[item.table].rows.push(item.row.clone()) }
+        if g_key(catalog.tables[item.table].columns.view_of(),item.row.view_of()) is .Some(key) {
+            catalog.tables[item.table].keys.insert(key.clone(),item.position)
+        }
+    }
+}
+priv fn g_undo_catalog(mut catalog: GCatalog, undo: [GUndo]) {
+    let i = undo.len()
+    while i > 0 {
+        i -= 1
+        g_undo_item(mut catalog,undo[i])
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum GAgg { Plain, Count, Sum, Min, Max }
+priv struct GProjection { name: str, agg: GAgg }
+
+priv fn g_project_parse(mut p: GParser) -> Vec<GProjection> fails { GeneralError } {
+    let fields: Vec<GProjection> = []
+    loop {
+        if gp_accept(mut p, "*") { fields.push(GProjection {name: "*", agg: .Plain}) }
+        else {
+            let name = gp_ref(mut p)?
+            let agg: GAgg = if name == "count" { .Count } else if name == "sum" { .Sum }
+                else if name == "min" { .Min } else if name == "max" { .Max } else { .Plain }
+            if agg != .Plain && gp_accept(mut p, "(") {
+                let col = if gp_accept(mut p, "*") { "*" } else { gp_ref(mut p)? }
+                gp_expect(mut p, ")")?
+                if col == "*" && agg != .Count { fail .Syntax }
+                fields.push(GProjection {name: col, agg})
+            } else { fields.push(GProjection {name, agg: .Plain}) }
+        }
+        if !gp_accept(mut p, ",") { break }
+    }
+    fields
+}
+priv struct GAggState { count: i64, sum: i64, selected: GCell, overflow: bool }
+priv fn g_agg_states(n: u64) -> Vec<GAggState> {
+    let result = Vec.with_capacity<GAggState>(n)
+    for _ in 0..n { result.push(GAggState {count: 0, sum: 0, selected: .Null, overflow: false}) }
+    result
+}
+priv fn g_agg_value(left: [GCell], right: [GCell], index: u64) -> GCell {
+    if index < left.len() { left[index].clone() } else { right[index-left.len()].clone() }
+}
+priv fn g_agg_update(mut states: Vec<GAggState>, indices: [u64], aggregates: [GAgg], left: [GCell], right: [GCell]) fails { GeneralError } {
+    for pidx in 0..indices.len() {
+        let index = indices[pidx]
+        let agg = aggregates[pidx]
+        if index == left.len()+right.len() { states[pidx].count += 1; continue }
+        if agg == .Plain && states[pidx].count != 0 { continue }
+        let cell = g_agg_value(left,right,index)
+        if agg == .Plain {
+            states[pidx].selected = move cell
+            states[pidx].count = 1
+            continue
+        }
+        if cell is .Null { continue }
+        states[pidx].count += 1
+        if agg == .Sum && !states[pidx].overflow {
+            let .Integer(value) = cell else { fail .TypeMismatch }
+            let total = std.i64.checked_add(states[pidx].sum,value) catch {
+                std.Overflow { .. } => { states[pidx].overflow = true; states[pidx].sum },
+            }
+            states[pidx].sum = total
+        } else if agg == .Min || agg == .Max {
+            if states[pidx].selected is .Null ||
+                (agg == .Min && g_order(cell,states[pidx].selected) == .Less) ||
+                (agg == .Max && g_order(cell,states[pidx].selected) == .Greater) {
+                states[pidx].selected = move cell
+            }
+        }
+    }
+}
+priv fn g_agg_match(mut groups: Map<str,u64>, mut buckets: Vec<Vec<GAggState>>, group: Option<u64>,
+    indices: [u64], aggregates: [GAgg], left: [GCell], right: [GCell]) fails { GeneralError } {
+    let bucket: u64 = 0
+    if group is .Some(index) {
+        let key = g_cell_json(g_agg_value(left,right,index))
+        if groups.lookup(key) is .Some(existing) { bucket = existing }
+        else {
+            bucket = buckets.len()
+            groups.insert(move key,bucket)
+            buckets.push(g_agg_states(indices.len()))
+        }
+    }
+    g_agg_update(mut buckets[bucket],indices,aggregates,left,right)?
+}
+// A bounded typed batch keeps aggregate reduction off the tagged row path.
+// Addition remains checked and in scan order; no unsafe horizontal SIMD sum.
+priv fn g_sum_batch(values: [i64], initial: i64) -> i64 fails { GeneralError } {
+    let total = initial
+    for value in values {
+        total = std.i64.checked_add(total,value) catch { _ => { fail .Overflow } }
+    }
+    total
+}
+priv fn g_sum_integer_batches(table: GTable, index: u64, predicates: [GPredicate]) -> GCell fails { GeneralError } {
+    let batch = Vec.with_capacity<i64>(64)
+    let count: u64 = 0
+    let sum: i64 = 0
+    for row in table.rows {
+        if !g_matches(row.view_of(),predicates) { continue }
+        let cell = row[index]
+        if cell is .Null { continue }
+        let .Integer(value) = cell else { fail .TypeMismatch }
+        batch.push(value)
+        count += 1
+        if batch.len() == 64 {
+            sum = g_sum_batch(batch.view_of(),sum)?
+            batch.clear()
+        }
+    }
+    sum = g_sum_batch(batch.view_of(),sum)?
+    if count == 0 { .Null } else { .Integer(sum) }
+}
+priv fn g_select(cat: GCatalog, mut p: GParser) -> GReply fails { GeneralError } {
+    let project = g_project_parse(mut p)?
+    gp_expect(mut p, "from")?
+    let name = gp_name(mut p)?
+    let first_index = g_table_index(cat, name)?
+    let first = cat.tables[first_index]
+    let fields = g_fields(first)
+    let join_table: Option<u64> = .None
+    let join_a: u64 = 0
+    let join_b: u64 = 0
+    let inner = gp_accept(mut p, "inner")
+    if inner || gp_accept(mut p, "join") {
+        if inner { gp_expect(mut p, "join")? }
+        let second_name = gp_name(mut p)?
+        if second_name == name { fail .Syntax }
+        let second_index = g_table_index(cat, second_name)?
+        let second = cat.tables[second_index]
+        for f in move g_fields(second) { fields.push(move f) }
+        gp_expect(mut p, "on")?
+        let a = gp_ref(mut p)?
+        gp_expect(mut p, "=")?
+        let b = gp_ref(mut p)?
+        join_a = g_resolve(fields.view_of(), a)?
+        join_b = g_resolve(fields.view_of(), b)?
+        let width = first.columns.len()
+        if join_a >= width && join_b < width {
+            let temp = join_a; join_a = join_b; join_b = temp
+        }
+        if join_a >= width || join_b < width || fields[join_a].kind != fields[join_b].kind { fail .TypeMismatch }
+        join_b -= width
+        join_table = .Some(second_index)
+    }
+    let predicates = g_predicates(mut p, fields.view_of())?
+    let group: Option<u64> = .None
+    if gp_accept(mut p, "group") {
+        gp_expect(mut p, "by")?
+        let column = gp_ref(mut p)?
+        group = .Some(g_resolve(fields.view_of(), column)?)
+    }
+    let order_name: Option<str> = .None
+    let descending = false
+    if gp_accept(mut p, "order") {
+        gp_expect(mut p, "by")?
+        order_name = .Some(gp_ref(mut p)?)
+        if gp_accept(mut p, "desc") { descending = true } else { let _ = gp_accept(mut p, "asc") }
+    }
+    let limit: u64 = 100001
+    let offset: u64 = 0
+    if gp_accept(mut p, "limit") {
+        limit = gp_number(mut p)?
+        if limit > 100000 { fail .Limit }
+    }
+    if gp_accept(mut p, "offset") { offset = gp_number(mut p)? }
+    gp_end(mut p)?
+    let indices: Vec<u64> = []
+    let aggregates: Vec<GAgg> = []
+    let reply = g_reply("SELECT", 0)
+    let has_agg = false
+    for item in project {
+        if item.agg == .Plain && item.name == "*" {
+            for i in 0..fields.len() {
+                indices.push(i)
+                aggregates.push(.Plain)
+                reply.columns.push(fields[i].name.clone())
+                reply.types.push(g_type_name(fields[i].kind))
+            }
+        } else {
+            let index = if item.name == "*" { fields.len() } else { g_resolve(fields.view_of(), item.name)? }
+            indices.push(index)
+            aggregates.push(item.agg)
+            if item.agg != .Plain { has_agg = true }
+            if item.agg == .Sum && fields[index].kind != .Integer { fail .TypeMismatch }
+            let label = match item.agg { .Plain => fields[index].name.clone(), .Count => "count",
+                .Sum => "sum", .Min => "min", .Max => "max" }
+            reply.columns.push(label)
+            reply.types.push(if item.agg == .Count || item.agg == .Sum { "integer" } else { g_type_name(fields[index].kind) })
+        }
+    }
+    if group.is_some() && !has_agg { fail .Syntax }
+    if has_agg {
+        for i in 0..aggregates.len() {
+            if aggregates[i] == .Plain && group != .Some(indices[i]) { fail .Syntax }
+        }
+    }
+    // A simple unordered projection can stop once the requested window is
+    // filled. OFFSET counts matching rows, not physical positions. Retain the
+    // implicit result-size guard when LIMIT was omitted.
+    if !has_agg && join_table.is_none() && order_name.is_none() &&
+        g_predicate_key(first,predicates.view_of()).is_none() {
+        let skip = offset
+        let start = if predicates.is_empty() { std.num.min(offset,first.rows.len()) } else { 0 }
+        if predicates.is_empty() { skip = 0 }
+        for i in start..first.rows.len() {
+            if reply.rows.len() == limit { break }
+            let row = first.rows[i]
+            if !g_matches(row.view_of(),predicates.view_of()) { continue }
+            if skip > 0 { skip -= 1; continue }
+            if reply.rows.len() == 100000 { fail .Limit }
+            let result: Vec<GCell> = []
+            for index in indices { result.push(row[index].clone()) }
+            reply.rows.push(move result)
+        }
+        reply.affected = reply.rows.len()
+        return reply
+    }
+    if has_agg && group.is_none() && join_table.is_none() && predicates.is_empty() &&
+        indices.len() == 1 && aggregates[0] == .Count && indices[0] == fields.len() {
+        reply.rows.push([GCell.Integer(first.rows.len().to_i64())])
+    } else if has_agg && group.is_none() && join_table.is_none() && indices.len() == 1 &&
+        aggregates[0] == .Sum && g_predicate_key(first,predicates.view_of()).is_none() {
+        reply.rows.push([g_sum_integer_batches(first,indices[0],predicates.view_of())?])
+    } else {
+        // Aggregate in scan order without retaining matched rows.
+        let matched: Vec<Vec<GCell>> = []
+        let groups: Map<str,u64> = Map.new()
+        let buckets: Vec<Vec<GAggState>> = []
+        if has_agg && group.is_none() { buckets.push(g_agg_states(indices.len())) }
+        let join_matches: u64 = 0
+        if join_table is .Some(second_index) {
+            let second = cat.tables[second_index]
+            // The primary key is already a unique hash index. Probe it directly
+            // instead of allocating a second right-side hash table and buckets.
+            if second.columns[join_b].primary {
+                for left in first.rows {
+                    if left[join_a] is .Null { continue }
+                    let key = g_cell_json(left[join_a])
+                    if second.keys.lookup(key) is .Some(index) {
+                        let right = second.rows[index]
+                        if g_join_matches(left.view_of(),right.view_of(),predicates.view_of()) {
+                            if join_matches >= 1000000 { fail .Limit }
+                            join_matches += 1
+                            if has_agg {
+                                g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),left.view_of(),right.view_of())?
+                            } else {
+                                let row = left.clone()
+                                for cell in right { row.push(cell.clone()) }
+                                matched.push(move row)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let map: Map<str, Vec<u64>> = Map.new()
+                for i in 0..second.rows.len() {
+                    let cell = second.rows[i][join_b]
+                    if cell is .Null { continue }
+                    let key = g_cell_json(cell)
+                    let items = map.remove(key) ?? []
+                    items.push(i)
+                    map.insert(move key, move items)
+                }
+                for left in first.rows {
+                    if left[join_a] is .Null { continue }
+                    let key = g_cell_json(left[join_a])
+                    if map.get_view(key) is .Some(items) {
+                        for index in items {
+                            let right = second.rows[index]
+                            if g_join_matches(left.view_of(),right.view_of(),predicates.view_of()) {
+                                if join_matches >= 1000000 { fail .Limit }
+                                join_matches += 1
+                                if has_agg {
+                                    g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),left.view_of(),right.view_of())?
+                                } else {
+                                    let row = left.clone()
+                                    for cell in right { row.push(cell.clone()) }
+                                    matched.push(move row)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let key = g_predicate_key(first,predicates.view_of())
+            if key is .Some(value) {
+                if first.keys.lookup(value) is .Some(position) {
+                    let row = first.rows[position]
+                    if g_matches(row.view_of(),predicates.view_of()) {
+                        if has_agg { g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),row.view_of(),[])? }
+                        else { matched.push(row.clone()) }
+                    }
+                }
+            } else {
+                for row in first.rows {
+                    if g_matches(row.view_of(),predicates.view_of()) {
+                        if has_agg { g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),row.view_of(),[])? }
+                        else { matched.push(row.clone()) }
+                    }
+                }
+            }
+        }
+        if has_agg {
+            for states in move buckets {
+                let result: Vec<GCell> = []
+                for pidx in 0..states.len() {
+                    let state = states[pidx]
+                    let agg = aggregates[pidx]
+                    if state.overflow { fail .Overflow }
+                    let value: GCell = if agg == .Plain { state.selected.clone() }
+                        else if agg == .Count { .Integer(state.count) }
+                        else if state.count == 0 { .Null }
+                        else if agg == .Sum { .Integer(state.sum) } else { state.selected.clone() }
+                    result.push(move value)
+                }
+                reply.rows.push(move result)
+            }
+        } else {
+            for row in matched {
+                let result: Vec<GCell> = []
+                for index in indices { result.push(row[index].clone()) }
+                reply.rows.push(move result)
+            }
+        }
+    }
+    if order_name is .Some(label) {
+        // ORDER BY selects a projected, unambiguous output column.
+        let found: Option<u64> = .None
+        for i in 0..reply.columns.len() {
+            if reply.columns[i] == label {
+                if found.is_some() { fail .ColumnMissing }
+                found = .Some(i)
+            }
+        }
+        let .Some(index) = found else { fail .ColumnMissing }
+        reply.rows.sort_by { (a: Vec<GCell>, b: Vec<GCell>) -> std.Ordering =>
+            if descending { g_order(b[index], a[index]) } else { g_order(a[index], b[index]) }
+        }
+    }
+    let count = reply.rows.len()
+    let start = if offset < count { offset } else { count }
+    let available = count - start
+    let length = if limit < available { limit } else { available }
+    if length > 100000 { fail .Limit }
+    reply.rows = reply.rows.slice(start, start + length)
+    reply.affected = length
+    reply
+}
+
+pub fn g_statement(mut catalog: GCatalog, sql: str) -> GReply fails { GeneralError } {
+    let undo: Vec<GUndo> = []
+    let parser = g_lex(sql)?
+    g_statement_tracked(mut catalog,mut parser,false,mut undo)?
+}
+priv fn g_statement_tracked(mut catalog: GCatalog, mut parser: GParser, track: bool, mut undo: Vec<GUndo>) -> GReply fails { GeneralError } {
+    if gp_accept(mut parser, "create") {
+        let table = g_make_table(mut parser)?
+        if (try g_table_index(catalog, table.name)).is_ok() { fail .TableExists }
+        if catalog.tables.len() >= 128 { fail .Limit }
+        if track {
+            if undo.len() >= GUNDO_MAX { fail .Limit }
+            undo.push(GUndo {kind: .Create, table: catalog.tables.len(), position: 0, row: []})
+        }
+        catalog.tables.push(move table)
+        return g_reply("CREATE TABLE", 0)
+    }
+    if gp_accept(mut parser, "insert") {
+        gp_expect(mut parser, "into")?
+        let name = gp_name(mut parser)?
+        let index = g_table_index(catalog, name)?
+        return g_reply("INSERT", g_insert(mut catalog.tables[index], mut parser, index, track, mut undo)?)
+    }
+    if gp_accept(mut parser, "update") {
+        let name = gp_name(mut parser)?
+        let index = g_table_index(catalog, name)?
+        return g_reply("UPDATE", g_update(mut catalog.tables[index], mut parser, index, track, mut undo)?)
+    }
+    if gp_accept(mut parser, "delete") {
+        gp_expect(mut parser, "from")?
+        let name = gp_name(mut parser)?
+        let index = g_table_index(catalog, name)?
+        return g_reply("DELETE", g_delete(mut catalog.tables[index], mut parser, index, track, mut undo)?)
+    }
+    if gp_accept(mut parser, "select") { return g_select(catalog, mut parser)? }
+    fail .Syntax
+}
+
+test "general SQL typed statements and atomic rejection" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, val TEXT NOT NULL, flag BOOLEAN)")?
+    let _ = g_statement(mut cat,"INSERT INTO t VALUES (1,'O''Brien',TRUE),(2,'x',NULL)")?
+    assert (try g_statement(mut cat,"INSERT INTO t VALUES (3,'ok',FALSE),(1,'bad',TRUE)")).is_err()
+    assert (try g_statement(mut cat,"UPDATE t SET val=NULL WHERE id=1")).is_err()
+    let result = g_statement(mut cat,"SELECT * FROM t ORDER BY id")?
+    assert result.rows == [[GCell.Integer(1), GCell.Text("O'Brien"), GCell.Boolean(true)], [.Integer(2), .Text("x"), .Null]]
+}
+
+test "general SQL aggregate NULL and integer overflow" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, val INT)")?
+    let result = g_statement(mut cat,"SELECT COUNT(*), SUM(val) FROM t")?
+    assert result.rows == [[GCell.Integer(0), .Null]]
+    let _ = g_statement(mut cat,"INSERT INTO t VALUES (1,9223372036854775807),(2,1)")?
+    assert (try g_statement(mut cat,"SELECT SUM(val) FROM t")).is_err()
+}
+
+test "streaming aggregate does not allocate a row per match" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, val INT)")?
+    for i in 0..512 {
+        let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,$i)")?
+    }
+    let start = std.perf.heap_allocs()
+    let result = g_statement(mut cat,"SELECT COUNT(*),SUM(val),MIN(val),MAX(val) FROM t")?
+    let allocations = std.perf.heap_allocs() - start
+    assert result.rows == [[GCell.Integer(512),.Integer(130816),.Integer(0),.Integer(511)]]
+    assert allocations < 128
+}
+
+test "unordered limit projects only requested rows" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, value TEXT)")?
+    for i in 0..256 { let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,'wide payload')")? }
+    let start = std.perf.heap_allocs()
+    let reply = g_statement(mut cat,"SELECT id FROM t WHERE id>=1 LIMIT 2 OFFSET 10")?
+    let allocations = std.perf.heap_allocs() - start
+    assert reply.rows == [[GCell.Integer(11)],[.Integer(12)]]
+    assert allocations < 100
+}
+
+test "unfiltered count uses catalog cardinality" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, val INT)")?
+    for i in 0..256 { let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,NULL)")? }
+    let start = std.perf.heap_allocs()
+    let r = g_statement(mut cat,"SELECT COUNT(*) FROM t")?
+    assert r.rows == [[GCell.Integer(256)]]
+    assert std.perf.heap_allocs() - start < 40
+}
+
+test "unique right join reuses existing primary key index" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE l(id INT PRIMARY KEY,k INT)")?
+    let _ = g_statement(mut cat,"CREATE TABLE r(k INT PRIMARY KEY,amount INT)")?
+    for i in 0..256 { let _ = g_statement(mut cat,"INSERT INTO r VALUES ($i,1)")? }
+    let _ = g_statement(mut cat,"INSERT INTO l VALUES (1,10),(2,10),(3,NULL),(4,999)")?
+    let start = std.perf.heap_allocs()
+    let reply = g_statement(mut cat,"SELECT SUM(r.amount) FROM l JOIN r ON l.k=r.k")?
+    let allocations = std.perf.heap_allocs() - start
+    assert reply.rows == [[GCell.Integer(2)]]
+    assert allocations < 100
+}

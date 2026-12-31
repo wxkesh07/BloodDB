@@ -1,0 +1,134 @@
+{
+  "rows": 100000,
+  "lookups": 1000,
+  "commits": 25,
+  "batch": 500,
+  "seed": 713,
+  "repeat": 3,
+  "sha256": {
+    "before": "7c2c5be35e4898dc718d37c8e579533df84ebcddf124df75a5786ec52e5d2732",
+    "after": "661f49b3c6bdf806d4b65e5841a0bb7d56e569e36c6adb8180c3d69f354e8955"
+  },
+  "runs": {
+    "before": [
+      {
+        "bulk_load_ms": 391.115181,
+        "point_reads_ms": 499.758643,
+        "filtered_sum_ms": 11.399472,
+        "join_group_ms": 47.441627,
+        "single_update_commit_p50_ms": 0.227168,
+        "single_update_commit_max_ms": 3.044685,
+        "batch_mutation_ms": 51.364976,
+        "rollback_ms": 0.086809,
+        "reconnect_count_ms": 95.98577,
+        "exact_verification_ms": 630.820889,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 778.524857,
+        "point_reads_ms": 622.514971,
+        "filtered_sum_ms": 21.826237,
+        "join_group_ms": 148.421442,
+        "single_update_commit_p50_ms": 1.703602,
+        "single_update_commit_max_ms": 3.957262,
+        "batch_mutation_ms": 51.119553,
+        "rollback_ms": 0.769474,
+        "reconnect_count_ms": 141.258303,
+        "exact_verification_ms": 667.93683,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 478.74474,
+        "point_reads_ms": 462.863118,
+        "filtered_sum_ms": 13.434371,
+        "join_group_ms": 66.959227,
+        "single_update_commit_p50_ms": 0.377241,
+        "single_update_commit_max_ms": 2.105814,
+        "batch_mutation_ms": 75.974079,
+        "rollback_ms": 0.197894,
+        "reconnect_count_ms": 118.942443,
+        "exact_verification_ms": 845.666886,
+        "verified_rows": 99900
+      }
+    ],
+    "after": [
+      {
+        "bulk_load_ms": 359.73142,
+        "point_reads_ms": 354.91132,
+        "filtered_sum_ms": 5.923344,
+        "join_group_ms": 21.387135,
+        "single_update_commit_p50_ms": 0.204544,
+        "single_update_commit_max_ms": 1.669591,
+        "batch_mutation_ms": 22.637343,
+        "rollback_ms": 0.05442,
+        "reconnect_count_ms": 85.917948,
+        "exact_verification_ms": 769.264584,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 434.734406,
+        "point_reads_ms": 136.625688,
+        "filtered_sum_ms": 5.056334,
+        "join_group_ms": 14.385609,
+        "single_update_commit_p50_ms": 0.185476,
+        "single_update_commit_max_ms": 0.749964,
+        "batch_mutation_ms": 13.271394,
+        "rollback_ms": 0.209662,
+        "reconnect_count_ms": 74.498387,
+        "exact_verification_ms": 607.922674,
+        "verified_rows": 99900
+      },
+      {
+        "bulk_load_ms": 420.024709,
+        "point_reads_ms": 627.78882,
+        "filtered_sum_ms": 8.896942,
+        "join_group_ms": 19.700558,
+        "single_update_commit_p50_ms": 0.583633,
+        "single_update_commit_max_ms": 3.518734,
+        "batch_mutation_ms": 86.678983,
+        "rollback_ms": 1.039275,
+        "reconnect_count_ms": 440.938935,
+        "exact_verification_ms": 771.596841,
+        "verified_rows": 99900
+      }
+    ]
+  },
+  "median_ms": {
+    "before": {
+      "bulk_load_ms": 478.74474,
+      "point_reads_ms": 499.758643,
+      "filtered_sum_ms": 13.434371,
+      "join_group_ms": 66.959227,
+      "single_update_commit_p50_ms": 0.377241,
+      "single_update_commit_max_ms": 3.044685,
+      "batch_mutation_ms": 51.364976,
+      "rollback_ms": 0.197894,
+      "reconnect_count_ms": 118.942443,
+      "exact_verification_ms": 667.93683
+    },
+    "after": {
+      "bulk_load_ms": 420.024709,
+      "point_reads_ms": 354.91132,
+      "filtered_sum_ms": 5.923344,
+      "join_group_ms": 19.700558,
+      "single_update_commit_p50_ms": 0.204544,
+      "single_update_commit_max_ms": 1.669591,
+      "batch_mutation_ms": 22.637343,
+      "rollback_ms": 0.209662,
+      "reconnect_count_ms": 85.917948,
+      "exact_verification_ms": 769.264584
+    }
+  },
+  "speedup": {
+    "bulk_load_ms": 1.1398013729711316,
+    "point_reads_ms": 1.4081225783387241,
+    "filtered_sum_ms": 2.2680382905331853,
+    "join_group_ms": 3.3988492610209313,
+    "single_update_commit_p50_ms": 1.8443024483729662,
+    "single_update_commit_max_ms": 1.8236112916277099,
+    "batch_mutation_ms": 2.2690373159076134,
+    "rollback_ms": 0.9438715647089124,
+    "reconnect_count_ms": 1.3843724829182373,
+    "exact_verification_ms": 0.868279710118567
+  }
+}

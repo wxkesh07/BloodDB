@@ -1,0 +1,6 @@
+[
+  {
+    "clients": 128,
+    "error": "SyntaxError('group commit queue is full; retry')"
+  }
+]

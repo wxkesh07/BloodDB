@@ -1,0 +1,441 @@
+namespace blooddb
+
+// General database format: one immutable CRC-chained SQL redo segment per write
+// transaction; the atomic manifest is the publication point. Unreferenced tail
+// segments are not committed and can be replaced by the next writer.
+const GHEAD_MAGIC: u64 = 0x0148454e45474442
+const GWAL_MAGIC: u64 = 0x014c415745474442
+const GWAL_BINARY_MAGIC: u64 = 0x024c415745474442
+const GMAX_SEGMENT: u64 = 64 * 1024 * 1024
+const GMAX_REVISIONS: u64 = 1000000
+
+@derive(Copy, std.Eq)
+priv struct GHead { revision: u64, checksum: u32 }
+
+pub struct GSession {
+    path: str,
+    catalog: GCatalog,
+    head: GHead,
+    active: bool,
+    strict: bool,
+    undo: Vec<GUndo>,
+    pending: Vec<str>,
+    pending_bytes: u64,
+    poisoned: bool,
+}
+
+priv fn g_zero_head() -> GHead { GHead {revision: 0, checksum: 0} }
+priv fn g_read(path: str, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { GeneralError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max) catch {
+        std.sys.IoError {kind: .NotFound, ..} => { return .None },
+        _ => { fail .Io },
+    }
+    .Some(bytes)
+}
+priv fn g_read_head(path: str) -> GHead needs { std.sys.Fs } fails { GeneralError } {
+    let .Some(bytes) = g_read(path, 24)? else { return g_zero_head() }
+    let data = bytes.view_of()
+    if data.len() != 24 || std.bytes.load_u64_le(data, 0) != GHEAD_MAGIC { fail .Corrupt }
+    if std.hash.crc32c(data[0..20]) != std.bytes.load_u32_le(data, 20) { fail .Corrupt }
+    let revision = std.bytes.load_u64_le(data, 8)
+    let checksum = std.bytes.load_u32_le(data, 16)
+    if revision == 0 || revision > GMAX_REVISIONS { fail .Corrupt }
+    GHead {revision, checksum}
+}
+priv fn g_head_bytes(head: GHead) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(24)
+    bytes.push_u64_le(GHEAD_MAGIC)
+    bytes.push_u64_le(head.revision)
+    bytes.push_u32_le(head.checksum)
+    bytes.push_u32_le(std.hash.crc32c(bytes.view_of()))
+    bytes
+}
+priv fn g_segment_path(path: str, revision: u64) -> str { "${path}.wal.$revision" }
+priv fn g_segment_bytes(head: GHead, statements: [str]) -> std.bytes.Bytes fails { GeneralError } {
+    // Bound the frame before allocating; reserve exactly one output buffer.
+    let payload_len: u64 = 4
+    for sql in statements {
+        if payload_len > GMAX_SEGMENT - 36 || sql.len() > GMAX_SEGMENT - 36 - payload_len { fail .Limit }
+        payload_len += 4 + sql.len()
+    }
+    let bytes = std.bytes.Bytes.with_capacity(payload_len + 32)
+    bytes.push_u64_le(GWAL_BINARY_MAGIC)
+    bytes.push_u64_le(head.revision + 1)
+    bytes.push_u32_le(head.checksum)
+    bytes.push_u64_le(payload_len)
+    bytes.push_u32_le(statements.len().to_u32())
+    for sql in statements {
+        bytes.push_u32_le(sql.len().to_u32())
+        bytes.push_str(sql)
+    }
+    bytes.push_u32_le(std.hash.crc32c(bytes.view_of()))
+    bytes
+}
+priv fn g_wal_magic(magic: u64) -> bool { magic == GWAL_MAGIC || magic == GWAL_BINARY_MAGIC }
+priv fn g_segment_statements(data: [u8], magic: u64) -> Vec<str> fails { GeneralError } {
+    if magic == GWAL_MAGIC {
+        let text = std.text.from_utf8_slice(data) catch { _ => { fail .Corrupt } }
+        return std.json.decode<Vec<str>>(text) catch { _ => { fail .Corrupt } }
+    }
+    let reader = std.bytes.Reader.new(data)
+    let .Some(count) = reader.u32_le() else { fail .Corrupt }
+    if count == 0 || count > 2000000 { fail .Corrupt }
+    let statements: Vec<str> = []
+    for _ in 0..count.to_u64() {
+        let .Some(length) = reader.u32_le() else { fail .Corrupt }
+        if length == 0 || length > 4 * 1024 * 1024 { fail .Corrupt }
+        let .Some(raw) = reader.take(length.to_u64()) else { fail .Corrupt }
+        let sql = std.text.from_utf8_slice(raw) catch { _ => { fail .Corrupt } }
+        statements.push(move sql)
+    }
+    if reader.remaining() != 0 { fail .Corrupt }
+    statements
+}
+
+priv fn g_replay_segment(path: str, mut catalog: GCatalog, previous: GHead) -> GHead needs { std.sys.Fs } fails { GeneralError } {
+    let file = g_segment_path(path, previous.revision + 1)
+    let .Some(bytes) = g_read(file, GMAX_SEGMENT)? else { fail .Corrupt }
+    let data = bytes.view_of()
+    if data.len() < 32 || !g_wal_magic(std.bytes.load_u64_le(data, 0)) ||
+        std.bytes.load_u64_le(data, 8) != previous.revision + 1 ||
+        std.bytes.load_u32_le(data, 16) != previous.checksum ||
+        std.bytes.load_u64_le(data, 20) != data.len() - 32 { fail .Corrupt }
+    let checksum = std.bytes.load_u32_le(data, data.len() - 4)
+    if std.hash.crc32c(data[0..data.len() - 4]) != checksum { fail .Corrupt }
+    let statements = g_segment_statements(data[28..data.len()-4],std.bytes.load_u64_le(data,0))?
+    if statements.is_empty() { fail .Corrupt }
+    for sql in statements {
+        let reply = g_statement(mut catalog, sql) catch { _ => { fail .Corrupt } }
+        if reply.tag == "SELECT" { fail .Corrupt }
+    }
+    GHead {revision: previous.revision + 1, checksum}
+}
+priv fn g_refresh(mut session: GSession) needs { std.sys.Fs } fails { GeneralError } {
+    if session.path == ":memory:" { return }
+    let lock = std.sys.Fs.lock_path(session.path, .Shared) catch { _ => { fail .Io } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let head = g_read_head(session.path)?
+    if head.revision < session.head.revision { fail .Corrupt }
+    if session.head.revision == 0 && head.revision != 0 { g_load_checkpoint(mut session, head)? }
+    while session.head.revision < head.revision {
+        session.head = g_replay_segment(session.path, mut session.catalog, session.head)?
+    }
+    if session.head != head { fail .Corrupt }
+}
+pub fn g_open(path: str) -> GSession needs { std.sys.Fs } fails { GeneralError } {
+    if path.is_empty() { fail .Io }
+    let session = GSession {path: path.clone(), catalog: g_empty_catalog(), head: g_zero_head(), active: false, strict: false, undo: [],
+        pending: [], pending_bytes: 0, poisoned: false}
+    g_refresh(mut session)?
+    session
+}
+priv fn g_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { GeneralError } {
+    let staged = std.sys.AtomicFile.create(path, 384) catch { _ => { fail .Io } }
+    std.sys.AtomicFile.write_all(staged, bytes) catch {
+        _ => { std.sys.AtomicFile.abort(move staged); fail .Io },
+    }
+    try {
+        std.sys.AtomicFile.commit_durable_staged(move staged, .Stable)?
+        true
+    } catch {
+        std.sys.AtomicCommitError.SyncDir { .. } => false,
+        _ => { fail .Io },
+    }
+}
+priv fn g_write_commit(path: str, head: GHead, statements: [str]) -> (GHead, bool) needs { std.sys.Fs } fails { GeneralError } {
+    if statements.is_empty() { return (head, true) }
+    if head.revision >= GMAX_REVISIONS { fail .Limit }
+    let segment = g_segment_bytes(head, statements)?
+    let next = GHead {revision: head.revision + 1,
+        checksum: std.bytes.load_u32_le(segment.view_of(), segment.len() - 4)}
+    let file = g_segment_path(path, next.revision)
+    if !g_atomic(file, segment.view_of())? { fail .Io }
+    let manifest = g_head_bytes(next)
+    let durable = g_atomic(path, manifest.view_of())?
+    (next, durable)
+}
+priv fn g_publish(mut session: GSession) needs { std.sys.Fs } fails { GeneralError } {
+    if session.pending.is_empty() || session.path == ":memory:" { return }
+    let lock = std.sys.Fs.lock_path(session.path) catch { _ => { fail .Io } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let latest = g_read_head(session.path)?
+    if latest != session.head {
+        if !session.active || session.strict { fail .Conflict }
+        let base = session.catalog.clone()
+        let touches = g_restore_base(mut base,session.undo.view_of())?
+        let rebased = g_rebase(session.path, move base, session.catalog, touches.view_of(), session.head, latest)?
+        let (next, durable) = g_write_commit(session.path, latest, rebased.statements.view_of())?
+        session.catalog = move rebased.catalog
+        session.head = next
+        if !durable { fail .Uncertain }
+        return
+    }
+    let (next, durable) = g_write_commit(session.path, session.head, session.pending.view_of())?
+    session.head = next
+    if !durable { fail .Uncertain }
+}
+
+priv fn g_clear_pending(mut session: GSession) {
+    session.undo.clear()
+    session.pending.clear()
+    session.pending_bytes = 0
+}
+priv fn g_reload(mut session: GSession) needs { std.sys.Fs } fails { GeneralError } {
+    let recovered = g_open(session.path)?
+    session = move recovered
+}
+priv fn g_failed_reload(mut session: GSession) needs { std.sys.Fs } fails { GeneralError } {
+    g_reload(mut session) catch {
+        error => { session.poisoned = true; fail error },
+    }
+}
+pub fn g_execute(mut session: GSession, sql: str) -> GReply needs { std.sys.Fs } fails { GeneralError } {
+    if session.poisoned { fail .Corrupt }
+    let active = session.active
+    if !active {
+        g_refresh(mut session) catch { error => { session.poisoned = true; fail error } }
+    }
+    let parser = g_lex(sql)?
+    if gp_accept(mut parser, "begin") {
+        let _ = gp_accept(mut parser, "transaction")
+        let strict = gp_accept(mut parser, "strict")
+        gp_end(mut parser)?
+        if active { fail .Transaction }
+        session.active = true
+        session.strict = strict
+        return g_reply("BEGIN", 0)
+    }
+    if gp_accept(mut parser, "rollback") {
+        let _ = gp_accept(mut parser, "transaction")
+        gp_end(mut parser)?
+        if !active { fail .Transaction }
+        g_undo_catalog(mut session.catalog,session.undo.view_of())
+        session.active = false
+        g_clear_pending(mut session)
+        return g_reply("ROLLBACK", 0)
+    }
+    if gp_accept(mut parser, "commit") {
+        let _ = gp_accept(mut parser, "transaction")
+        gp_end(mut parser)?
+        if !active { fail .Transaction }
+        g_publish(mut session) catch {
+            error => {
+                if error == .Uncertain {
+                    session.active = false
+                    g_clear_pending(mut session)
+                    g_failed_reload(mut session)?
+                }
+                fail error
+            },
+        }
+        session.active = false
+        g_clear_pending(mut session)
+        return g_reply("COMMIT", 0)
+    }
+    if gp_accept(mut parser, "checkpoint") {
+        gp_end(mut parser)?
+        if active { fail .Transaction }
+        g_checkpoint(mut session)?
+        return g_reply("CHECKPOINT", 0)
+    }
+    if gp_accept(mut parser, "select") { return g_select(session.catalog, mut parser)? }
+    // Validate the bound before mutation. JSON escaping can expand the payload;
+    // the final encoded frame is checked separately during publication.
+    if sql.len() > 4 * 1024 * 1024 || session.pending_bytes + sql.len() > 8 * 1024 * 1024 { fail .Limit }
+    let reply = g_statement_tracked(mut session.catalog, mut parser, active, mut session.undo)?
+    if session.path != ":memory:" {
+        session.pending.push(sql.clone())
+        session.pending_bytes += sql.len()
+    }
+    if !active {
+        g_publish(mut session) catch {
+            error => {
+                g_failed_reload(mut session)?
+                fail error
+            },
+        }
+        g_clear_pending(mut session)
+    }
+    reply
+}
+
+pub fn g_run_session(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let session = g_open(path) catch {
+        error => {
+            let json = g_encode_error(error)
+            std.sys.Stdio.write_out("$json\n") catch { std.sys.IoError { .. } => { return 1 } }
+            return 1
+        },
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options {max_line_bytes: 4 * 1024 * 1024, buffer_bytes: 64 * 1024})
+    loop {
+        let next = reader.next_line() catch { _ => { let json = g_encode_error(.Io); std.sys.Stdio.write_out("$json\n") catch { std.sys.IoError { .. } => { return 1 } }; return 1 } }
+        let .Some(line) = next else { return 0 }
+        let json = try { let reply = g_execute(mut session, line)?; g_encode(reply) } catch { error => g_encode_error(error) }
+        std.sys.Stdio.write_out("$json\n") catch { std.sys.IoError { .. } => { return 1 } }
+    }
+}
+
+const GCHECK_MAGIC: u64 = 0x01504e5345474442
+const GCHECK_MAX: u64 = 512 * 1024 * 1024
+@derive(std.Json)
+priv struct GCheckpointTable {name: str, columns: Vec<GColumn>, rows: Vec<Vec<GCell>>}
+@derive(std.Json)
+priv struct GCheckpoint {revision: u64, checksum: u32, tables: Vec<GCheckpointTable>}
+
+priv fn g_checkpoint_path(path: str) -> str { "${path}.checkpoint" }
+priv fn g_checkpoint(mut session: GSession) needs { std.sys.Fs } fails { GeneralError } {
+    if session.path == ":memory:" || session.head.revision == 0 { return }
+    let lock = std.sys.Fs.lock_path(session.path) catch { _ => { fail .Io } }
+    defer std.sys.Fs.Lock.release(move lock)
+    if g_read_head(session.path)? != session.head { fail .Conflict }
+    let bytes = g_pack_checkpoint(session.catalog,session.head)?
+    if !g_atomic(g_checkpoint_path(session.path), bytes.view_of())? { fail .Uncertain }
+}
+
+/// Read a durable checkpoint and rebuild indexes from the typed rows.
+/// The caller holds the manifest lock; retained redo files are not pruned.
+priv fn g_load_checkpoint(mut session: GSession, head: GHead) needs { std.sys.Fs } fails { GeneralError } {
+    let .Some(bytes) = g_read(g_checkpoint_path(session.path), GCHECK_MAX)? else { return }
+    let data = bytes.view_of()
+    if data.len() < 12 { fail .Corrupt }
+    let snapshot = if std.bytes.load_u64_le(data,0) == GPAGE_MAGIC {
+        g_unpack_checkpoint(data)?
+    } else {
+        if std.bytes.load_u64_le(data, 0) != GCHECK_MAGIC ||
+            std.hash.crc32c(data[0..data.len() - 4]) != std.bytes.load_u32_le(data, data.len() - 4) { fail .Corrupt }
+        let text = std.text.from_utf8_slice(data[8..data.len() - 4]) catch { _ => { fail .Corrupt } }
+        std.json.decode<GCheckpoint>(text) catch { _ => { fail .Corrupt } }
+    }
+    if snapshot.revision == 0 || snapshot.revision > head.revision || snapshot.tables.len() > 128 { fail .Corrupt }
+    let .Some(segment) = g_read(g_segment_path(session.path, snapshot.revision), GMAX_SEGMENT)? else { fail .Corrupt }
+    let frame = segment.view_of()
+    if frame.len() < 32 || !g_wal_magic(std.bytes.load_u64_le(frame, 0)) ||
+        std.bytes.load_u64_le(frame, 8) != snapshot.revision ||
+        std.bytes.load_u32_le(frame, frame.len() - 4) != snapshot.checksum ||
+        std.hash.crc32c(frame[0..frame.len() - 4]) != snapshot.checksum { fail .Corrupt }
+    let catalog = g_empty_catalog()
+    for t in move snapshot.tables {
+        if t.columns.is_empty() || t.columns.len() > 128 || t.rows.len() > GROWS_MAX ||
+            (try g_table_index(catalog, t.name)).is_ok() { fail .Corrupt }
+        let primary: u64 = 0
+        let names: Set<str> = Set.new()
+        for column in t.columns {
+            if !names.insert(column.name.clone()) { fail .Corrupt }
+            if column.primary { primary += 1 }
+        }
+        if primary > 1 { fail .Corrupt }
+        let table = GTable {name: t.name.clone(), columns: t.columns.clone(), rows: [], keys: Map.new()}
+        for row in move t.rows {
+            if row.len() != table.columns.len() { fail .Corrupt }
+            for i in 0..row.len() {
+                g_validate_cell(table.columns[i], row[i]) catch { _ => { fail .Corrupt } }
+            }
+            if g_key(table.columns.view_of(), row.view_of()) is .Some(key) {
+                if table.keys.contains(key) { fail .Corrupt }
+                table.keys.insert(key.clone(), table.rows.len())
+            }
+            table.rows.push(move row)
+        }
+        catalog.tables.push(move table)
+    }
+    session.catalog = move catalog
+    session.head = GHead {revision: snapshot.revision, checksum: snapshot.checksum}
+}
+
+test "general journal explicit rollback and checkpoint reopen" {
+    provide { std.sys.MemFs } {
+        let db = g_open("general-test.db")?
+        let _ = g_execute(mut db,"CREATE TABLE t(id INT PRIMARY KEY, val INT)")?
+        let _ = g_execute(mut db,"INSERT INTO t VALUES (1,10)")?
+        let _ = g_execute(mut db,"CHECKPOINT")?
+        let _ = g_execute(mut db,"BEGIN")?
+        let _ = g_execute(mut db,"UPDATE t SET val=20 WHERE id=1")?
+        let _ = g_execute(mut db,"ROLLBACK")?
+        let _ = g_execute(mut db,"INSERT INTO t VALUES (2,30)")?
+        let reopened = g_open("general-test.db")?
+        let reply = g_execute(mut reopened,"SELECT * FROM t ORDER BY id")?
+        assert reply.rows == [[GCell.Integer(1), .Integer(10)], [.Integer(2), .Integer(30)]]
+    }
+}
+
+test "general journal disjoint snapshot transactions merge" {
+    provide { std.sys.MemFs } {
+        let a = g_open("mvcc-test.db")?
+        let _ = g_execute(mut a,"CREATE TABLE t(id INT PRIMARY KEY,val INT)")?
+        let _ = g_execute(mut a,"INSERT INTO t VALUES (1,0),(2,0)")?
+        let b = g_open("mvcc-test.db")?
+        let _ = g_execute(mut a,"BEGIN")?
+        let _ = g_execute(mut b,"BEGIN")?
+        let _ = g_execute(mut a,"UPDATE t SET val=1 WHERE id=1")?
+        let _ = g_execute(mut b,"UPDATE t SET val=2 WHERE id=2")?
+        let _ = g_execute(mut a,"COMMIT")?
+        let _ = g_execute(mut b,"COMMIT")?
+        let reply = g_execute(mut a,"SELECT val FROM t ORDER BY val")?
+        assert reply.rows == [[GCell.Integer(1)], [.Integer(2)]]
+    }
+}
+
+test "strict group transaction rejects external writes even when disjoint" {
+    provide { std.sys.MemFs } {
+        let a = g_open("strict-test.db")?
+        let _ = g_execute(mut a,"CREATE TABLE t(id INT PRIMARY KEY,val INT)")?
+        let _ = g_execute(mut a,"INSERT INTO t VALUES (1,0),(2,0)")?
+        let b = g_open("strict-test.db")?
+        let _ = g_execute(mut a,"BEGIN STRICT")?
+        let _ = g_execute(mut a,"UPDATE t SET val=10 WHERE id=1")?
+        let _ = g_execute(mut b,"UPDATE t SET val=20 WHERE id=2")?
+        assert (try g_execute(mut a,"COMMIT")).is_err()
+        let _ = g_execute(mut a,"ROLLBACK")?
+        let reply = g_execute(mut a,"SELECT * FROM t ORDER BY id")?
+        assert reply.rows == [[GCell.Integer(1), .Integer(0)],[.Integer(2),.Integer(20)]]
+    }
+}
+
+test "row undo reverses mixed swap deletes, inserts, updates and table creation" {
+    provide { std.sys.MemFs } {
+        let db = g_open(":memory:")?
+        let _ = g_execute(mut db,"CREATE TABLE t(id INT PRIMARY KEY,val TEXT)")?
+        let _ = g_execute(mut db,"INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d')")?
+        let original = g_execute(mut db,"SELECT * FROM t")?
+        let _ = g_execute(mut db,"BEGIN")?
+        let _ = g_execute(mut db,"DELETE FROM t WHERE id=2")?
+        let _ = g_execute(mut db,"UPDATE t SET val='x' WHERE id=4")?
+        let _ = g_execute(mut db,"INSERT INTO t VALUES (2,'y'),(5,'z')")?
+        let _ = g_execute(mut db,"DELETE FROM t WHERE id>=3")?
+        let _ = g_execute(mut db,"CREATE TABLE temp(id INT)")?
+        let _ = g_execute(mut db,"INSERT INTO temp VALUES (9)")?
+        let _ = g_execute(mut db,"ROLLBACK")?
+        let reply = g_execute(mut db,"SELECT * FROM t")?
+        assert reply.rows == original.rows
+        assert (try g_execute(mut db,"SELECT * FROM temp")).is_err()
+        let result = g_execute(mut db,"SELECT val FROM t WHERE id=4")?
+        assert result.rows == [[GCell.Text("d")]]
+    }
+}
+
+test "WAL binary framing uses one reserved buffer" {
+    let before = GHead {revision: 7, checksum: 123}
+    let statements: Vec<str> = ["INSERT INTO t VALUES (1,'abcdefghijklmnopqrstuvwxyz0123456789')", "UPDATE t SET val='abcdefghijklmnopqrstuvwxyz0123456789' WHERE id=1"]
+    let start = std.perf.heap_allocs()
+    let frame = g_segment_bytes(before, statements.view_of())?
+    let allocations = std.perf.heap_allocs() - start
+    let data = frame.view_of()
+    assert std.bytes.load_u64_le(data,0) == GWAL_BINARY_MAGIC
+    assert std.bytes.load_u64_le(data,8) == 8
+    assert std.bytes.load_u32_le(data,16) == 123
+    assert std.bytes.load_u64_le(data,20) == data.len()-32
+    assert std.hash.crc32c(data[0..data.len()-4]) == std.bytes.load_u32_le(data,data.len()-4)
+    assert g_segment_statements(data[28..data.len()-4],GWAL_BINARY_MAGIC)? == statements
+    assert allocations <= 1
+}
+
+test "WAL rejects oversized payload before frame allocation" {
+    let buffer = std.bytes.Bytes.with_capacity(1048576)
+    for _ in 0..262144 { buffer.push_str("xxxx") }
+    let statement = buffer.to_str()?
+    let statements = Vec.filled<str>(65, move statement)
+    let start = std.perf.heap_allocs()
+    assert (try g_segment_bytes(g_zero_head(),statements.view_of())).is_err()
+    assert std.perf.heap_allocs() == start
+}

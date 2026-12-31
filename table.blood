@@ -65,6 +65,43 @@ pub fn truncate_table(mut table: Table, length: u64) {
     table.categories.truncate(length)
 }
 
+/// Replace non-key values in place. The primary-key index remains valid.
+pub fn update_row(mut table: Table, id: u64, amount: Option<u64>, category: Option<u64>) -> bool {
+    let .Some(position) = table.index.lookup(id) else { return false }
+    if amount is .Some(value) { table.amounts[position] = value }
+    if category is .Some(value) { table.categories[position] = value }
+    true
+}
+
+/// Remove a row by moving the last row into its position and repairing the index.
+pub fn delete_row(mut table: Table, id: u64) -> bool {
+    let .Some(position) = table.index.lookup(id) else { return false }
+    let last = row_count(table) - 1
+    let _ = table.index.remove(id)
+    if position != last {
+        let moved_id = table.ids[last]
+        table.ids[position] = moved_id
+        table.amounts[position] = table.amounts[last]
+        table.categories[position] = table.categories[last]
+        table.index.insert(moved_id, position)
+    }
+    table.ids.truncate(last)
+    table.amounts.truncate(last)
+    table.categories.truncate(last)
+    true
+}
+
+/// Copy the original transaction prefix only when a transaction first changes an existing row.
+pub fn copy_table_prefix(table: Table, length: u64) -> Table {
+    assert length <= row_count(table)
+    let copy = new_table()
+    for position in 0..length {
+        let .Some(row) = row_at(table, position) else { assert false; break }
+        assert insert(mut copy, row)
+    }
+    copy
+}
+
 pub fn has_category(table: Table, threshold: u64) -> bool {
     for category in table.categories {
         if category >= threshold { return true }
@@ -176,4 +213,19 @@ test "interleaved inserts and truncation preserve table invariants" {
             assert lookup(table, model[position].id) == .Some(model[position])
         }
     }
+}
+
+
+test "update and swap delete repair the primary key index" {
+    let table = new_table()
+    for i in 0..4 { assert insert(mut table, Row { id: i, amount: i * 10, category: i }) }
+    assert update_row(mut table, 2, .Some(99), .None)
+    assert lookup(table, 2) == .Some(Row { id: 2, amount: 99, category: 2 })
+    assert delete_row(mut table, 1)
+    assert lookup(table, 1).is_none()
+    assert lookup(table, 3) == .Some(Row { id: 3, amount: 30, category: 3 })
+    assert delete_row(mut table, 3)
+    assert !delete_row(mut table, 3)
+    assert row_count(table) == 2
+    assert sum_where_category(table, 0) == .Some(99)
 }
