@@ -1,0 +1,11 @@
+{
+  "rows_exact": 10000000,
+  "load_seconds": 35.78714964200026,
+  "checkpoint_seconds": 1.1328731710000284,
+  "reopen_count_seconds": 8.520453834000364,
+  "full_verification_seconds": 15.179798230000415,
+  "checkpoint_bytes": 270204968,
+  "committed_batches": 100,
+  "cap_rejected": true,
+  "child_maxrss_platform_units": 2307668
+}

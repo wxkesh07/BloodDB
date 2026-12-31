@@ -10,10 +10,31 @@ import threading
 import psycopg
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
-from postgres_gateway import Gateway
+from postgres_gateway import Gateway, ProtocolError, bind_sql, MAX_MESSAGE
+from blooddb_client import BloodDBError
+
+
+def verify_admission(exe,root):
+    # One Bind parameter is legal on the wire; repeated expansion must not
+    # construct a SQL command exceeding the native line limit.
+    literal="'" + "é"*(MAX_MESSAGE//4) + "'"
+    try:
+        bind_sql("SELECT $1,$1,$1",[literal])
+    except ProtocolError as error:
+        assert "limit" in str(error).lower()
+    else:
+        raise AssertionError("oversized expansion accepted")
+    with Gateway(("127.0.0.1",0),exe,root/"admission","blooddb","test-password123",group_commit_ms=5) as server:
+        try:
+            server.group.execute("INSERT " + "x"*MAX_MESSAGE)
+        except BloodDBError as error:
+            assert "limit" in str(error).lower(), str(error)
+        else:
+            raise AssertionError("oversized group SQL accepted")
 
 
 def run(exe,root):
+    verify_admission(exe,root)
     cert=root/"cert.pem"
     key=root/"key.pem"
     subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",

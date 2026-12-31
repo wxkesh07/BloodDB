@@ -26,6 +26,8 @@ from pathlib import Path
 from blooddb_client import BloodDBError, Connection
 
 MAX_MESSAGE = 4 * 1024 * 1024
+MAX_PENDING_SQL_BYTES = 32 * 1024 * 1024
+POSITIONAL_PARAMETER = re.compile(r"\$([1-9][0-9]*)")
 MAX_NAMES = 128
 OID = {"integer": (20, 8), "text": (25, -1), "boolean": (16, 1)}
 
@@ -146,6 +148,9 @@ def bind_sql(sql, literals):
     """Substitute positional parameters only outside SQL single-quoted literals."""
     output = []
     used = set()
+    size = len(sql.encode("utf8"))
+    if size > MAX_MESSAGE:
+        raise ProtocolError("expanded SQL exceeds byte limit")
     at = 0
     quoted = False
     while at < len(sql):
@@ -158,13 +163,17 @@ def bind_sql(sql, literals):
                 continue
             quoted = not quoted
         elif c == "$" and not quoted:
-            match = re.match(r"\$([1-9][0-9]*)", sql[at:])
+            match = POSITIONAL_PARAMETER.match(sql,at)
             if not match:
                 raise ProtocolError("unsupported parameter syntax")
             index = int(match.group(1))
             if not 1 <= index <= len(literals):
                 raise ProtocolError("parameter index out of bounds")
-            output.append(literals[index - 1])
+            literal = literals[index - 1]
+            size += len(literal.encode("utf8")) - len(match.group())
+            if size > MAX_MESSAGE:
+                raise ProtocolError("expanded SQL exceeds byte limit")
+            output.append(literal)
             used.add(index)
             at += len(match.group())
             continue
@@ -212,11 +221,13 @@ class GroupCommit:
     concurrent writes force the entire successful subset to conflict rather
     than permit stale net-write rebase. Statement errors remain independent.
     """
-    def __init__(self, executable, database, delay_ms):
+    def __init__(self, executable, database, delay_ms, max_clients=32):
         self.executable = executable
         self.database = database
         self.delay = delay_ms / 1000
-        self.pending = queue.Queue(maxsize=64)
+        self.pending = queue.Queue(maxsize=max(64,max_clients))
+        self.batch_limit = 64 if max_clients > 64 else 32
+        self.pending_bytes = 0
         self.lock = threading.Lock()
         self.closed = False
         self.commits = 0
@@ -227,14 +238,24 @@ class GroupCommit:
 
     def execute(self, sql):
         future = Future()
+        size = len(sql.encode("utf8"))
+        if size > MAX_MESSAGE:
+            raise BloodDBError("SQL exceeds byte limit")
         with self.lock:
             if self.closed:
                 raise BloodDBError("group commit coordinator is closed")
+            if self.pending_bytes + size > MAX_PENDING_SQL_BYTES:
+                raise BloodDBError("group commit pending byte limit exceeded; retry")
             try:
                 self.pending.put_nowait((sql, future))
             except queue.Full as exc:
                 raise BloodDBError("group commit queue is full; retry") from exc
-        return future.result()
+            self.pending_bytes += size
+        try:
+            return future.result()
+        finally:
+            with self.lock:
+                self.pending_bytes -= size
 
     def run(self):
         carry = None
@@ -249,7 +270,7 @@ class GroupCommit:
                 batch = [first]
                 size = len(first[0].encode("utf8"))
                 deadline = time.monotonic() + self.delay
-                while len(batch) < 32:
+                while len(batch) < self.batch_limit:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -506,9 +527,34 @@ class Session:
                     self.failed_extended = True
 
 
+class DeferredConnection:
+    """Autocommit clients routed to GroupCommit do not need their own engine.
+
+    Open the private native session only for statements actually routed to it;
+    explicit transactions stay pinned to that session until disconnect.
+    """
+    def __init__(self, executable, database):
+        self.executable = executable
+        self.database = database
+        self.db = None
+
+    def execute_response(self, sql):
+        if self.db is None:
+            self.db = Connection(self.executable, self.database, mode="general")
+        return self.db.execute_response(sql)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.db is not None:
+            self.db.close()
+
+
 class Gateway(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 256
 
     def __init__(self, address, executable, database, user, password, tls_context=None, max_clients=32, group_commit_ms=0):
         self.executable = executable
@@ -516,6 +562,8 @@ class Gateway(socketserver.ThreadingTCPServer):
         self.user = user
         self.password = password
         self.tls_context = tls_context
+        if not 1 <= max_clients <= 256:
+            raise ValueError("max_clients must be 1–256")
         self.slots = threading.BoundedSemaphore(max_clients)
         if not 0 <= group_commit_ms <= 25:
             raise ValueError("group commit delay must be 0–25 ms")
@@ -524,7 +572,7 @@ class Gateway(socketserver.ThreadingTCPServer):
         self.group = None
         super().__init__(address, Handler)
         if group_commit_ms:
-            self.group = GroupCommit(executable, database, group_commit_ms)
+            self.group = GroupCommit(executable, database, group_commit_ms, max_clients)
 
     def server_close(self):
         super().server_close()
@@ -576,7 +624,7 @@ class Handler(socketserver.BaseRequestHandler):
                     or not hmac.compare_digest(supplied.encode(), self.server.password.encode())):
                 error(conn, "authentication failed", "28P01", True)
                 return
-            with Connection(self.server.executable, self.server.database, mode="general") as db:
+            with DeferredConnection(self.server.executable, self.server.database) as db:
                 send(conn, b"R", i32(0))
                 for name, value in {
                     "server_version": "15.0 (BloodDB experimental)", "server_encoding": "UTF8", "client_encoding": "UTF8",
@@ -602,6 +650,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=55432)
     parser.add_argument("--user", default="blooddb")
+    parser.add_argument("--max-clients",type=int,default=32,help="bounded active connection limit (1–256)")
     parser.add_argument("--group-commit-ms",type=int,default=0,help="optional bounded autocommit DML batching (0 disables, 1–25 ms)")
     parser.add_argument("--cert")
     parser.add_argument("--key")
@@ -609,6 +658,8 @@ def main():
     password = os.environ.get("BLOODDB_PASSWORD")
     if not password or len(password) < 12:
         parser.error("set BLOODDB_PASSWORD to a strong password of at least 12 characters")
+    if not 1 <= args.max_clients <= 256:
+        parser.error("--max-clients must be 1–256")
     if not 0 <= args.group_commit_ms <= 25:
         parser.error("--group-commit-ms must be 0–25")
     if bool(args.cert) != bool(args.key):
@@ -620,7 +671,7 @@ def main():
         tls.load_cert_chain(args.cert, args.key)
     if not ipaddress.ip_address(args.host).is_loopback and tls is None:
         parser.error("remote listening requires TLS")
-    with Gateway((args.host, args.port), args.executable, args.database, args.user, password, tls, group_commit_ms=args.group_commit_ms) as server:
+    with Gateway((args.host, args.port), args.executable, args.database, args.user, password, tls, max_clients=args.max_clients, group_commit_ms=args.group_commit_ms) as server:
         print(f"BloodDB experimental PostgreSQL gateway on {args.host}:{server.server_address[1]}", flush=True)
         server.serve_forever()
 

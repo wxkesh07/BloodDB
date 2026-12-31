@@ -1,0 +1,12 @@
+Base executable: 8d02e6b00b313fcdbcdde84dfc6f135e34b2680a5ee0625a39b1124687a449b3
+Candidate executable: 145e50b8024f9ccd32e2d1cbcd8cbbcf9a14f5b048f9f1a963108aa30c92052c
+Blood check 0; native release 39/39; lint 0 findings; native release build 0.
+Red-green evidence: unordered limit 545 allocations >=100 -> <100; checkpoint 11 allocations >2 -> <=2; right PK join 306 allocations >=100 -> <100.
+Capacity baseline failed inserting beyond 1M; final 10M exact, extra row rejected.
+128-client baseline group commit queue full; final 64,128,256 exact with overload and overlap rejection.
+Aggregate SQLite differential, general 100k CLI, old candidate storage upgrade/corruption, gateway, group commit, legacy, memory, stress, WASM build and smoke, final 10M capacity: all exit 0.
+Extra query oracle passed after test SQL ambiguity corrected; 200k result-cap integration passed.
+Review: no blocking engine findings. Bind expansion regression red oversized accepted, green bounded rejection; group request byte cap and pending budget enforced. Gateway/group/64-128-256 repeated after review fixes passed.
+Physical power failure, 512MiB exact byte boundary, large-table concurrent catalogs, browser integration and production soak unverified in this slice.
+
+Final five-engine comparison 1k smoke and 100k three repetitions passed exact verification.

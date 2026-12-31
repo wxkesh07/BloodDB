@@ -20,6 +20,8 @@ pub struct GCatalog { tables: Vec<GTable> }
 priv enum GUndoKind { Create, Insert, Update, Delete }
 priv struct GUndo {kind: GUndoKind, table: u64, position: u64, row: Vec<GCell>}
 const GUNDO_MAX: u64 = 1000000
+// In-memory table ceiling; checkpoint byte and transaction limits are independent.
+const GROWS_MAX: u64 = 10000000
 
 pub struct GReply { columns: Vec<str>, types: Vec<str>, rows: Vec<Vec<GCell>>, affected: u64, tag: str }
 pub fn g_empty_catalog() -> GCatalog { GCatalog { tables: [] } }
@@ -281,7 +283,7 @@ priv fn g_insert(mut table: GTable, mut p: GParser, table_index: u64, track: boo
             let _ = keys.insert(key.clone())
         }
         pending.push(move row)
-        if table.rows.len() + pending.len() > 1000000 { fail .Limit }
+        if table.rows.len() + pending.len() > GROWS_MAX { fail .Limit }
         if !gp_accept(mut p, ",") { break }
     }
     gp_end(mut p)?
@@ -361,29 +363,34 @@ priv fn g_order(a: GCell, b: GCell) -> std.Ordering {
         _ => .Equal,
     }
 }
+priv fn g_predicate_matches(cell: GCell, predicate: GPredicate) -> bool {
+    if predicate.op == .IsNull { return cell is .Null }
+    if predicate.op == .IsNotNull { return !(cell is .Null) }
+    if cell is .Null || predicate.value is .Null { return false }
+    let order = g_order(cell, predicate.value)
+    match predicate.op {
+        .Eq => order == .Equal,
+        .Ne => order != .Equal,
+        .Lt => order == .Less,
+        .Le => order != .Greater,
+        .Gt => order == .Greater,
+        .Ge => order != .Less,
+        _ => false,
+    }
+}
 priv fn g_matches(row: [GCell], predicates: [GPredicate]) -> bool {
     for predicate in predicates {
-        let cell = row[predicate.index]
-        if predicate.op == .IsNull {
-            if !(cell is .Null) { return false }
-            continue
+        if !g_predicate_matches(row[predicate.index],predicate) { return false }
+    }
+    true
+}
+priv fn g_join_matches(left: [GCell], right: [GCell], predicates: [GPredicate]) -> bool {
+    for predicate in predicates {
+        if predicate.index < left.len() {
+            if !g_predicate_matches(left[predicate.index],predicate) { return false }
+        } else {
+            if !g_predicate_matches(right[predicate.index-left.len()],predicate) { return false }
         }
-        if predicate.op == .IsNotNull {
-            if cell is .Null { return false }
-            continue
-        }
-        if cell is .Null || predicate.value is .Null { return false }
-        let order = g_order(cell, predicate.value)
-        let yes = match predicate.op {
-            .Eq => order == .Equal,
-            .Ne => order != .Equal,
-            .Lt => order == .Less,
-            .Le => order != .Greater,
-            .Gt => order == .Greater,
-            .Ge => order != .Less,
-            _ => false,
-        }
-        if !yes { return false }
     }
     true
 }
@@ -527,6 +534,86 @@ priv fn g_project_parse(mut p: GParser) -> Vec<GProjection> fails { GeneralError
     }
     fields
 }
+priv struct GAggState { count: i64, sum: i64, selected: GCell, overflow: bool }
+priv fn g_agg_states(n: u64) -> Vec<GAggState> {
+    let result = Vec.with_capacity<GAggState>(n)
+    for _ in 0..n { result.push(GAggState {count: 0, sum: 0, selected: .Null, overflow: false}) }
+    result
+}
+priv fn g_agg_value(left: [GCell], right: [GCell], index: u64) -> GCell {
+    if index < left.len() { left[index].clone() } else { right[index-left.len()].clone() }
+}
+priv fn g_agg_update(mut states: Vec<GAggState>, indices: [u64], aggregates: [GAgg], left: [GCell], right: [GCell]) fails { GeneralError } {
+    for pidx in 0..indices.len() {
+        let index = indices[pidx]
+        let agg = aggregates[pidx]
+        if index == left.len()+right.len() { states[pidx].count += 1; continue }
+        if agg == .Plain && states[pidx].count != 0 { continue }
+        let cell = g_agg_value(left,right,index)
+        if agg == .Plain {
+            states[pidx].selected = move cell
+            states[pidx].count = 1
+            continue
+        }
+        if cell is .Null { continue }
+        states[pidx].count += 1
+        if agg == .Sum && !states[pidx].overflow {
+            let .Integer(value) = cell else { fail .TypeMismatch }
+            let total = std.i64.checked_add(states[pidx].sum,value) catch {
+                std.Overflow { .. } => { states[pidx].overflow = true; states[pidx].sum },
+            }
+            states[pidx].sum = total
+        } else if agg == .Min || agg == .Max {
+            if states[pidx].selected is .Null ||
+                (agg == .Min && g_order(cell,states[pidx].selected) == .Less) ||
+                (agg == .Max && g_order(cell,states[pidx].selected) == .Greater) {
+                states[pidx].selected = move cell
+            }
+        }
+    }
+}
+priv fn g_agg_match(mut groups: Map<str,u64>, mut buckets: Vec<Vec<GAggState>>, group: Option<u64>,
+    indices: [u64], aggregates: [GAgg], left: [GCell], right: [GCell]) fails { GeneralError } {
+    let bucket: u64 = 0
+    if group is .Some(index) {
+        let key = g_cell_json(g_agg_value(left,right,index))
+        if groups.lookup(key) is .Some(existing) { bucket = existing }
+        else {
+            bucket = buckets.len()
+            groups.insert(move key,bucket)
+            buckets.push(g_agg_states(indices.len()))
+        }
+    }
+    g_agg_update(mut buckets[bucket],indices,aggregates,left,right)?
+}
+// A bounded typed batch keeps aggregate reduction off the tagged row path.
+// Addition remains checked and in scan order; no unsafe horizontal SIMD sum.
+priv fn g_sum_batch(values: [i64], initial: i64) -> i64 fails { GeneralError } {
+    let total = initial
+    for value in values {
+        total = std.i64.checked_add(total,value) catch { _ => { fail .Overflow } }
+    }
+    total
+}
+priv fn g_sum_integer_batches(table: GTable, index: u64, predicates: [GPredicate]) -> GCell fails { GeneralError } {
+    let batch = Vec.with_capacity<i64>(64)
+    let count: u64 = 0
+    let sum: i64 = 0
+    for row in table.rows {
+        if !g_matches(row.view_of(),predicates) { continue }
+        let cell = row[index]
+        if cell is .Null { continue }
+        let .Integer(value) = cell else { fail .TypeMismatch }
+        batch.push(value)
+        count += 1
+        if batch.len() == 64 {
+            sum = g_sum_batch(batch.view_of(),sum)?
+            batch.clear()
+        }
+    }
+    sum = g_sum_batch(batch.view_of(),sum)?
+    if count == 0 { .Null } else { .Integer(sum) }
+}
 priv fn g_select(cat: GCatalog, mut p: GParser) -> GReply fails { GeneralError } {
     let project = g_project_parse(mut p)?
     gp_expect(mut p, "from")?
@@ -611,100 +698,134 @@ priv fn g_select(cat: GCatalog, mut p: GParser) -> GReply fails { GeneralError }
             if aggregates[i] == .Plain && group != .Some(indices[i]) { fail .Syntax }
         }
     }
-    // Match rows using a hash join when a second table is present; NULL never joins.
-    let matched: Vec<Vec<GCell>> = []
-    if join_table is .Some(second_index) {
-        let second = cat.tables[second_index]
-        let map: Map<str, Vec<u64>> = Map.new()
-        for i in 0..second.rows.len() {
-            let cell = second.rows[i][join_b]
-            if cell is .Null { continue }
-            let key = g_cell_json(cell)
-            let items = map.remove(key) ?? []
-            items.push(i)
-            map.insert(move key, move items)
-        }
-        for left in first.rows {
-            if left[join_a] is .Null { continue }
-            let key = g_cell_json(left[join_a])
-            if map.get_view(key) is .Some(items) {
-                for index in items {
-                    let row = left.clone()
-                    for cell in second.rows[index] { row.push(cell.clone()) }
-                    if g_matches(row.view_of(), predicates.view_of()) {
-                        if matched.len() >= 1000000 { fail .Limit }
-                        matched.push(move row)
-                    }
-                }
-            }
-        }
-    } else {
-        let key: Option<str> = .None
-        for predicate in predicates {
-            if predicate.op == .Eq && first.columns[predicate.index].primary && !(predicate.value is .Null) {
-                key = .Some(g_cell_json(predicate.value))
-            }
-        }
-        if key is .Some(value) {
-            if first.keys.lookup(value) is .Some(position) {
-                let row = first.rows[position]
-                if g_matches(row.view_of(), predicates.view_of()) { matched.push(row.clone()) }
-            }
-        } else {
-            for row in first.rows {
-                if g_matches(row.view_of(), predicates.view_of()) { matched.push(row.clone()) }
-            }
-        }
-    }
-    if has_agg {
-        let groups: Map<str, Vec<u64>> = Map.new()
-        if group is .Some(index) {
-            for i in 0..matched.len() {
-                let key = g_cell_json(matched[i][index])
-                let items = groups.remove(key) ?? []
-                items.push(i)
-                groups.insert(move key, move items)
-            }
-        } else {
-            let items: Vec<u64> = []
-            for i in 0..matched.len() { items.push(i) }
-            groups.insert("all", move items)
-        }
-        for key in groups.keys_view() {
-            let .Some(items) = groups.get_view(key) else { fail .Corrupt }
-            let result: Vec<GCell> = []
-            for pidx in 0..indices.len() {
-                let index = indices[pidx]
-                let agg = aggregates[pidx]
-                if agg == .Plain { result.push(matched[items[0]][index].clone()); continue }
-                let count: i64 = 0
-                let sum: i64 = 0
-                let selected: GCell = .Null
-                for position in items {
-                    if index == fields.len() { count += 1; continue }
-                    let cell = matched[position][index]
-                    if cell is .Null { continue }
-                    count += 1
-                    if agg == .Sum {
-                        let .Integer(value) = cell else { fail .TypeMismatch }
-                        sum = std.i64.checked_add(sum, value) catch { _ => { fail .Overflow } }
-                    } else if agg == .Min || agg == .Max {
-                        if selected is .Null || (agg == .Min && g_order(cell, selected) == .Less) ||
-                            (agg == .Max && g_order(cell, selected) == .Greater) { selected = cell.clone() }
-                    }
-                }
-                let value: GCell = if agg == .Count { .Integer(count) }
-                    else if count == 0 { .Null }
-                    else if agg == .Sum { .Integer(sum) } else { move selected }
-                result.push(move value)
-            }
-            reply.rows.push(move result)
-        }
-    } else {
-        for row in matched {
+    // A simple unordered projection can stop once the requested window is
+    // filled. OFFSET counts matching rows, not physical positions. Retain the
+    // implicit result-size guard when LIMIT was omitted.
+    if !has_agg && join_table.is_none() && order_name.is_none() &&
+        g_predicate_key(first,predicates.view_of()).is_none() {
+        let skip = offset
+        let start = if predicates.is_empty() { std.num.min(offset,first.rows.len()) } else { 0 }
+        if predicates.is_empty() { skip = 0 }
+        for i in start..first.rows.len() {
+            if reply.rows.len() == limit { break }
+            let row = first.rows[i]
+            if !g_matches(row.view_of(),predicates.view_of()) { continue }
+            if skip > 0 { skip -= 1; continue }
+            if reply.rows.len() == 100000 { fail .Limit }
             let result: Vec<GCell> = []
             for index in indices { result.push(row[index].clone()) }
             reply.rows.push(move result)
+        }
+        reply.affected = reply.rows.len()
+        return reply
+    }
+    if has_agg && group.is_none() && join_table.is_none() && predicates.is_empty() &&
+        indices.len() == 1 && aggregates[0] == .Count && indices[0] == fields.len() {
+        reply.rows.push([GCell.Integer(first.rows.len().to_i64())])
+    } else if has_agg && group.is_none() && join_table.is_none() && indices.len() == 1 &&
+        aggregates[0] == .Sum && g_predicate_key(first,predicates.view_of()).is_none() {
+        reply.rows.push([g_sum_integer_batches(first,indices[0],predicates.view_of())?])
+    } else {
+        // Aggregate in scan order without retaining matched rows.
+        let matched: Vec<Vec<GCell>> = []
+        let groups: Map<str,u64> = Map.new()
+        let buckets: Vec<Vec<GAggState>> = []
+        if has_agg && group.is_none() { buckets.push(g_agg_states(indices.len())) }
+        let join_matches: u64 = 0
+        if join_table is .Some(second_index) {
+            let second = cat.tables[second_index]
+            // The primary key is already a unique hash index. Probe it directly
+            // instead of allocating a second right-side hash table and buckets.
+            if second.columns[join_b].primary {
+                for left in first.rows {
+                    if left[join_a] is .Null { continue }
+                    let key = g_cell_json(left[join_a])
+                    if second.keys.lookup(key) is .Some(index) {
+                        let right = second.rows[index]
+                        if g_join_matches(left.view_of(),right.view_of(),predicates.view_of()) {
+                            if join_matches >= 1000000 { fail .Limit }
+                            join_matches += 1
+                            if has_agg {
+                                g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),left.view_of(),right.view_of())?
+                            } else {
+                                let row = left.clone()
+                                for cell in right { row.push(cell.clone()) }
+                                matched.push(move row)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let map: Map<str, Vec<u64>> = Map.new()
+                for i in 0..second.rows.len() {
+                    let cell = second.rows[i][join_b]
+                    if cell is .Null { continue }
+                    let key = g_cell_json(cell)
+                    let items = map.remove(key) ?? []
+                    items.push(i)
+                    map.insert(move key, move items)
+                }
+                for left in first.rows {
+                    if left[join_a] is .Null { continue }
+                    let key = g_cell_json(left[join_a])
+                    if map.get_view(key) is .Some(items) {
+                        for index in items {
+                            let right = second.rows[index]
+                            if g_join_matches(left.view_of(),right.view_of(),predicates.view_of()) {
+                                if join_matches >= 1000000 { fail .Limit }
+                                join_matches += 1
+                                if has_agg {
+                                    g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),left.view_of(),right.view_of())?
+                                } else {
+                                    let row = left.clone()
+                                    for cell in right { row.push(cell.clone()) }
+                                    matched.push(move row)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let key = g_predicate_key(first,predicates.view_of())
+            if key is .Some(value) {
+                if first.keys.lookup(value) is .Some(position) {
+                    let row = first.rows[position]
+                    if g_matches(row.view_of(),predicates.view_of()) {
+                        if has_agg { g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),row.view_of(),[])? }
+                        else { matched.push(row.clone()) }
+                    }
+                }
+            } else {
+                for row in first.rows {
+                    if g_matches(row.view_of(),predicates.view_of()) {
+                        if has_agg { g_agg_match(mut groups,mut buckets,group,indices.view_of(),aggregates.view_of(),row.view_of(),[])? }
+                        else { matched.push(row.clone()) }
+                    }
+                }
+            }
+        }
+        if has_agg {
+            for states in move buckets {
+                let result: Vec<GCell> = []
+                for pidx in 0..states.len() {
+                    let state = states[pidx]
+                    let agg = aggregates[pidx]
+                    if state.overflow { fail .Overflow }
+                    let value: GCell = if agg == .Plain { state.selected.clone() }
+                        else if agg == .Count { .Integer(state.count) }
+                        else if state.count == 0 { .Null }
+                        else if agg == .Sum { .Integer(state.sum) } else { state.selected.clone() }
+                    result.push(move value)
+                }
+                reply.rows.push(move result)
+            }
+        } else {
+            for row in matched {
+                let result: Vec<GCell> = []
+                for index in indices { result.push(row[index].clone()) }
+                reply.rows.push(move result)
+            }
         }
     }
     if order_name is .Some(label) {
@@ -786,4 +907,51 @@ test "general SQL aggregate NULL and integer overflow" {
     assert result.rows == [[GCell.Integer(0), .Null]]
     let _ = g_statement(mut cat,"INSERT INTO t VALUES (1,9223372036854775807),(2,1)")?
     assert (try g_statement(mut cat,"SELECT SUM(val) FROM t")).is_err()
+}
+
+test "streaming aggregate does not allocate a row per match" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, val INT)")?
+    for i in 0..512 {
+        let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,$i)")?
+    }
+    let start = std.perf.heap_allocs()
+    let result = g_statement(mut cat,"SELECT COUNT(*),SUM(val),MIN(val),MAX(val) FROM t")?
+    let allocations = std.perf.heap_allocs() - start
+    assert result.rows == [[GCell.Integer(512),.Integer(130816),.Integer(0),.Integer(511)]]
+    assert allocations < 128
+}
+
+test "unordered limit projects only requested rows" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, value TEXT)")?
+    for i in 0..256 { let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,'wide payload')")? }
+    let start = std.perf.heap_allocs()
+    let reply = g_statement(mut cat,"SELECT id FROM t WHERE id>=1 LIMIT 2 OFFSET 10")?
+    let allocations = std.perf.heap_allocs() - start
+    assert reply.rows == [[GCell.Integer(11)],[.Integer(12)]]
+    assert allocations < 100
+}
+
+test "unfiltered count uses catalog cardinality" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY, val INT)")?
+    for i in 0..256 { let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,NULL)")? }
+    let start = std.perf.heap_allocs()
+    let r = g_statement(mut cat,"SELECT COUNT(*) FROM t")?
+    assert r.rows == [[GCell.Integer(256)]]
+    assert std.perf.heap_allocs() - start < 40
+}
+
+test "unique right join reuses existing primary key index" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE l(id INT PRIMARY KEY,k INT)")?
+    let _ = g_statement(mut cat,"CREATE TABLE r(k INT PRIMARY KEY,amount INT)")?
+    for i in 0..256 { let _ = g_statement(mut cat,"INSERT INTO r VALUES ($i,1)")? }
+    let _ = g_statement(mut cat,"INSERT INTO l VALUES (1,10),(2,10),(3,NULL),(4,999)")?
+    let start = std.perf.heap_allocs()
+    let reply = g_statement(mut cat,"SELECT SUM(r.amount) FROM l JOIN r ON l.k=r.k")?
+    let allocations = std.perf.heap_allocs() - start
+    assert reply.rows == [[GCell.Integer(2)]]
+    assert allocations < 100
 }

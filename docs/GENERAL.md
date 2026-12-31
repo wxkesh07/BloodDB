@@ -68,9 +68,9 @@ Keep the manifest, checkpoint and every retained segment together. Stop all
 writers before copying them for an offline backup. Use only local filesystems
 with the required locking, atomic rename, and durable sync semantics.
 Do not delete individual files or copy an active database. The legacy `sql`
-format is incompatible; keep separate paths. The new general engine reads older general-mode databases, but older binaries cannot read newly written version-2 segments or checkpoints. Back up the complete closed database before upgrading. No online backup, compaction, WAL pruning, replication, disk-resident page allocator or bounded buffer pool exists yet. Binary pages are a checkpoint format, not a disk-resident table engine. Memory use still scales with live rows and concurrent session catalogs.
-Implemented limits include 1M rows per table, 1M revisions, 4 MiB input line,
-8 MiB pending redo SQL per transaction, 64 MiB redo frame, 256 MiB checkpoint,
+format is incompatible; keep separate paths. The new general engine reads older general-mode databases, but older binaries cannot read newly written version-2 segments or checkpoints. Back up the complete closed database before upgrading. Older releases enforcing the 1M-row / 256 MiB caps cannot reopen larger stores; the frame layout has not changed. No online backup, compaction, WAL pruning, replication, disk-resident page allocator or bounded buffer pool exists yet. Binary pages are a checkpoint format, not a disk-resident table engine. Memory use still scales with live rows and concurrent session catalogs.
+Implemented limits include 10M rows per in-memory table, 1M revisions, 4 MiB input line,
+8 MiB pending redo SQL per transaction, 64 MiB redo frame, 512 MiB checkpoint,
 100k result rows and 1M undo records per explicit transaction. These are limits, not capacity guarantees.
 
 ## Concurrent transactions
@@ -93,7 +93,7 @@ Normal commits and rollback use only touched-row undo. Stale explicit transactio
 ## Experimental PostgreSQL driver gateway
 
 A thin Python gateway exposes a limited PostgreSQL v3 protocol to the native
-engine, with one native process per client. Use a temporary file path for
+engine, with a native process lazily opened per client for non-batched statements. Use a temporary file path for
 experimentation; this is not a secure multi-tenant production service.
 
 ```sh
@@ -117,10 +117,12 @@ For TLS, supply `--cert` and `--key` and configure the client with
 requires TLS; unencrypted authentication is permitted on loopback only.
 Never expose this experimental gateway to the public internet.
 
+Optional `--max-clients 256` raises the default 32-client connection ceiling (allowed range 1–256). The DML queue is bounded at the greater of 64 and the configured client limit, and at 32 MiB of outstanding UTF-8 SQL. Expanded prepared SQL and each grouped request are capped at 4 MiB; overload is explicitly rejected. Explicit transactions still require separate native catalogs; high connection counts are not a promise of bounded memory.
+
 Optional `--group-commit-ms 5` batches eligible autocommit INSERT, UPDATE
 and DELETE requests from different clients in one native strict transaction.
 The FIFO coordinator waits at most the configured collection interval
-(1–25 ms, zero disables), bounds groups at 32 requests, and acknowledges
+(1–25 ms, zero disables), bounds groups at 32 requests (64 if configured for more than 64 clients), and acknowledges
 successful statements only after the durable COMMIT reply. A statement-level
 constraint failure does not poison other valid statements in the group.
 An external concurrent commit causes the group to conflict rather than rebase;

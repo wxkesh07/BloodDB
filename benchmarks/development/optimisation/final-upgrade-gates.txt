@@ -1,0 +1,11 @@
+Final release binary SHA-256: 8d02e6b00b313fcdbcdde84dfc6f135e34b2680a5ee0625a39b1124687a449b3
+All listed exit codes zero on final verified binary, or source checks:
+Blood check; Blood lint (0 findings); Blood release tests (35 passed)
+Aggregate SQLite differential incl. boundaries and overflow
+General CLI (2,000 differential, 80 concurrent commits, 100k exact, 6 interruptions, 4 corruption cases)
+Old executable storage upgrade; PostgreSQL gateway TLS/prepared/rollback; grouped commits
+Legacy SQL; memory pressure; extended stress; general 1M capacity + cap rejection
+8/16/32/64 client overload/concurrency regression; legacy 10M exact verification
+WASM release build and smoke; five-engine 1,000-row smoke and 100,000-row three-trial comparison
+Initial lint command failed due to unsupported --offline switch; rerun correctly and named overflow handler corrected before final verification.
+Review: no blocking engine findings; three medium test/benchmark coverage findings resolved.

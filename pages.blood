@@ -42,8 +42,28 @@ priv fn g_get_cell(mut reader: std.bytes.Reader) -> GCell fails { GeneralError }
     if tag == 4 || tag == 5 { return .Boolean(tag == 5) }
     fail .Corrupt
 }
+priv fn g_checkpoint_payload_size(catalog: GCatalog) -> u64 fails { GeneralError } {
+    let size: u64 = 4
+    for table in catalog.tables {
+        size += 4 + table.name.len() + 4 + 8
+        for column in table.columns { size += 4 + column.name.len() + 3 }
+        for row in table.rows {
+            for cell in row {
+                size += match cell {
+                    .Null => 1, .Integer(_) => 9, .Boolean(_) => 1,
+                    .Text(text) => 5 + text.len(),
+                }
+            }
+            if size > GCHECK_MAX { fail .Limit }
+        }
+    }
+    let pages = (size + GPAGE_PAYLOAD - 1) / GPAGE_PAYLOAD
+    if pages * GPAGE_SIZE + GPAGE_HEADER > GCHECK_MAX { fail .Limit }
+    size
+}
 priv fn g_pack_checkpoint(catalog: GCatalog, head: GHead) -> std.bytes.Bytes fails { GeneralError } {
-    let payload = std.bytes.Bytes.new()
+    // Size once, before allocation; no geometric payload reallocations.
+    let payload = std.bytes.Bytes.with_capacity(g_checkpoint_payload_size(catalog)?)
     payload.push_u32_le(catalog.tables.len().to_u32())
     for table in catalog.tables {
         g_put_text(mut payload,table.name)
@@ -121,7 +141,7 @@ priv fn g_unpack_checkpoint(data: [u8]) -> GCheckpoint fails { GeneralError } {
             columns.push(GColumn {name: field,kind,nullable: nullable == 1,primary: primary == 1})
         }
         let .Some(n) = reader.u64_le() else { fail .Corrupt }
-        if n > 1000000 || n * width.to_u64() > reader.remaining() { fail .Corrupt }
+        if n > GROWS_MAX || n * width.to_u64() > reader.remaining() { fail .Corrupt }
         let rows: Vec<Vec<GCell>> = []
         for _ in 0..n {
             let row: Vec<GCell> = []
@@ -143,4 +163,16 @@ test "binary checkpoint page codec round trips signed extremes and UTF8" {
     assert snapshot.revision == 1
     assert snapshot.checksum == 42
     assert snapshot.tables[0].rows == cat.tables[0].rows
+}
+
+test "checkpoint encoder reserves bounded buffers" {
+    let cat = g_empty_catalog()
+    let _ = g_statement(mut cat,"CREATE TABLE t(id INT PRIMARY KEY,val TEXT)")?
+    for i in 0..512 { let _ = g_statement(mut cat,"INSERT INTO t VALUES ($i,'row text spanning pages with many records')")? }
+    let start = std.perf.heap_allocs()
+    let bytes = g_pack_checkpoint(cat,GHead {revision: 1,checksum: 42})?
+    let allocations = std.perf.heap_allocs() - start
+    assert bytes.len() > GPAGE_SIZE
+    assert allocations <= 2
+    assert g_unpack_checkpoint(bytes.view_of())?.tables[0].rows == cat.tables[0].rows
 }

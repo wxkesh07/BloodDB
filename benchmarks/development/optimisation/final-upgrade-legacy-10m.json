@@ -1,0 +1,17 @@
+{
+  "status": "passed",
+  "rows": 10000000,
+  "point_lookups": 10000,
+  "full_rows_verified": 10000000,
+  "seed": 713,
+  "batch": 100000,
+  "snapshot_bytes": 240000036,
+  "snapshot_sha256": "ba930580ae719d89c2c61fabcaf335fc62633b099658e98ee5f1e63c04aacd45",
+  "seconds": {
+    "load_and_commit": 27.195,
+    "reopen_count": 4.8,
+    "point_lookups": 2.558,
+    "aggregate_including_oracle": 0.701,
+    "full_scan_and_verification": 11.702
+  }
+}

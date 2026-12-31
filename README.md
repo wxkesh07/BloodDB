@@ -7,7 +7,63 @@
 
 [![BloodDB verification](https://github.com/wxkesh07/BloodDB/actions/workflows/ci.yml/badge.svg)](https://github.com/wxkesh07/BloodDB/actions/workflows/ci.yml)
 
-BloodDB aims to become a competitive database for native applications and browsers. Its engine uses the Blood programming language. The project measures performance against SQLite and DuckDB with repeatable workloads and checks the results for correctness.
+BloodDB aims to become a competitive database for native applications and browsers. Its engine uses the Blood programming language. The project measures performance against SQLite, DuckDB, PostgreSQL and MariaDB with repeatable workloads and checks the results for correctness.
+
+## Latest development verification — 31 Dec 2026
+
+> Experimental general SQL development build, **not v0.2.0 release results**.
+> Local Linux x86-64 test evidence; not an assertion that GitHub CI has passed or
+> that BloodDB is production-ready.
+
+| Verification | Observed result |
+|---|---|
+| Native release tests | **39/39 passed**; zero lint findings |
+| General SQL capacity | **10,000,000 rows** loaded, checkpointed, reopened and verified exactly; next row rejected |
+| Concurrent clients | **256 configured clients**, five writes each, exact reopened rows, overload and duplicate-key rejection |
+| Recovery and compatibility | WAL/checkpoint recovery, previous-format upgrade, SQLite differential, gateway TLS/rollback, WASM smoke passed |
+
+### Five-engine relational benchmark
+
+100,000 input rows, 1,000 point reads, 25 single-update commits, three trials per
+engine. Median milliseconds; lower is better. Every engine passed exact result
+verification (99,900 retained rows per trial).
+
+| Engine | Bulk load | 1,000 point reads | Filtered SUM | Join + group | Commit p50 |
+|---|---:|---:|---:|---:|---:|
+| BloodDB | 296.696 | 170.492 | 3.406 | 18.029 | 0.185 |
+| SQLite | 698.390 | 175.563 | 8.677 | 36.485 | 0.076 |
+| DuckDB | 4,227.629 | 1,166.492 | 6.705 | 9.156 | 0.905 |
+| PostgreSQL | 1,489.083 | 813.876 | 11.322 | 29.762 | 1.358 |
+| MariaDB | 1,380.161 | 607.422 | 15.430 | 83.516 | 1.165 |
+
+BloodDB had the lowest observed median bulk-load, point-read and filtered-SUM
+latencies in this specific workload. DuckDB led join/group and SQLite led
+single-update commit p50. BloodDB uses the native line-JSON CLI, SQLite/DuckDB
+use embedded adapters, and PostgreSQL/MariaDB use local TCP. Results include
+client overhead and are not universal speed rankings.
+
+### Paired query optimisation (100,000-row fixture)
+
+| Query | Before | After | Observed speedup |
+|---|---:|---:|---:|
+| COUNT(*) | 1.150 ms | 0.344 ms | 3.3× |
+| Filtered LIMIT/OFFSET | 34.266 ms | 0.346 ms | 99.0× |
+| Indexed JOIN | 21.633 ms | 1.209 ms | 17.9× |
+
+### Capacity and limitations
+
+- 10M-row load/commit: 35.79 s; checkpoint: 1.13 s;
+  exact reopened verification: 15.18 s; peak child RSS ≈ 2.20 GiB.
+- 256-client p99: 7.33 s; high-concurrency latency remains a bottleneck.
+- General SQL is still memory-resident; disk-backed page cache, full cost-based optimizer,
+  hardware SIMD, shared native MVCC and production power-loss/soak testing remain unfinished.
+
+**Evidence:** [technical report](docs/PRODUCTION-FOUNDATION.md) ·
+[raw five-engine trials](benchmarks/development/optimisation/production-five-engine-100k.json) ·
+[capacity test](benchmarks/development/optimisation/production-capacity-10m.json) ·
+[256-client stress results](benchmarks/development/optimisation/production-scale-256.json) ·
+[paired query trials](benchmarks/development/optimisation/production-query-paired.json) ·
+[verification gates](benchmarks/development/optimisation/production-gates.txt).
 
 ## Project goals
 
